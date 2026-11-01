@@ -163,9 +163,13 @@ emu wait screen $((10 * slow)) || true
 step "the program crashes part way"
 set_effect melt
 ended=$(count 'neochumby: the overlay after that')
-emu exec sh -c '(until p=$(pidof neochumby-transitions); do usleep 20000; done; usleep 100000; kill -SEGV $p) >/dev/null 2>&1 &' > /dev/null
+finished=$(count 'neochumby-transitions: melt')
+# SIGABRT: a SIGSEGV sent from outside only resets Rust's handler, and it runs on.
+emu exec sh -c '(until p=$(pidof neochumby-transitions); do usleep 20000; done; usleep 100000; kill -ABRT $p) >/dev/null 2>&1 &' > /dev/null
 emu tap 160 "$clock_y"
 wait_count 'neochumby: the overlay after that' $((ended + 1)) "the crash wasn't ended"
+[ "$(count 'neochumby-transitions: melt')" = "$finished" ] || fail "the program wasn't crashed: it finished"
+sleep 1
 emu wait screen $((10 * slow)) || true
 emu shot "$out/crash-after.png"
 window_off "after the program crashed"
@@ -221,13 +225,14 @@ set_effect crt
 # A session that's killed isn't started again here: the screen is what's left.
 emu exec sh -c '(until pidof neochumby-transitions; do usleep 20000; done; usleep 200000; kill -KILL $(pidof neochumby)) >/dev/null 2>&1 &' > /dev/null
 emu tap 160 "$clock_y"
+# What the hook says when the session is gone; then the console is quiet.
 i=0
-while emu exec pidof neochumby > /dev/null 2>&1 && [ "$i" -lt $((10 * slow)) ]; do
+until emu log | grep -q 'neochumby exited: 137'; do
   i=$((i + 1))
+  [ "$i" -lt $((30 * slow)) ] || fail "the session wasn't killed"
   sleep 0.5
 done
-ex sh -c 'pidof neochumby || echo the session is gone' | grep -q 'gone' || fail "the session wasn't killed"
-sleep 1
+sleep 3
 emu shot "$out/session-killed.png"
 window_off "after the session was killed"
 screen_is_fb0 "after the session was killed"
