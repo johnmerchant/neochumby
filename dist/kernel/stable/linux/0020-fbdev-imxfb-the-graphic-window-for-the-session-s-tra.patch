@@ -1,0 +1,548 @@
+Description: fbdev: imxfb: the graphic window, for the session's transitions
+ The i.MX21's and i.MX27's LCD controller blends a second plane, the graphic
+ window, over the screen, with one alpha and one colour key. With
+ FB_IMX_GRAPHIC_WINDOW it's /dev/fb1, a buffer the panel's size allocated once,
+ and /proc/driver/imxfb/window, root's, which sets on, alpha, key_on, key, x, y,
+ w, h and start in one write.
+ .
+ The window starts off, as "switch off the graphic window" has it: the stock
+ firmware leaves it on, and the kernel would inherit noise. What programs the
+ controller now writes what the driver keeps, which is 0 unless the file has
+ turned the window on. It doesn't stay on by itself: closing a descriptor open
+ for writing turns it off, however its holder ended, as does 8 s with no write.
+ .
+ From the i.MX21 manual, chapter 26: the window is only turned on with the
+ LCDC's HCLK off; its position is 0 to XMAX and YMAX with no clipping described,
+ so a window off the screen is refused, as are a width that isn't a multiple of
+ 16 and a size of 0; the picture lies within 4 MB, or there's no window; and the
+ window must have the screen's depth, so a set of fb0's mode to another turns
+ it off and it can't be turned on over one. Only the background's SSA and POS
+ are said to be double buffered, so the window's registers go in just after
+ the window or the frame ends, polling LISR, whose bits are set without the
+ interrupt's enable (and which also counts underruns: the file reports them).
+Author: John Merchant <john@johnmerchant.dev>
+Upstream-Status: Inappropriate [AI generated code]
+Signed-off-by: John Merchant <john@johnmerchant.dev>
+Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
+---
+--- a/drivers/video/fbdev/Kconfig
++++ b/drivers/video/fbdev/Kconfig
+@@ -155,6 +155,15 @@
+ 	select FB_MODE_HELPERS
+ 	select VIDEOMODE_HELPERS
+ 
++config FB_IMX_GRAPHIC_WINDOW
++	bool "i.MX21/27 graphic window as a second framebuffer"
++	depends on FB_IMX && PROC_FS
++	help
++	  The i.MX21's and i.MX27's LCD controller can blend a second plane,
++	  the graphic window, over the screen, with an alpha value and a
++	  colour key. Say Y to have it as a second framebuffer, off until
++	  root turns it on through /proc/driver/imxfb/window.
++
+ config FB_CYBER2000
+ 	tristate "CyberPro 2000/2010/5000 support"
+ 	depends on FB && PCI && HAS_IOPORT && (BROKEN || !SPARC64)
+--- a/drivers/video/fbdev/imxfb.c
++++ b/drivers/video/fbdev/imxfb.c
+@@ -29,7 +29,14 @@
+ #include <linux/io.h>
+ #include <linux/lcd.h>
+ #include <linux/math64.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
+ #include <linux/bitfield.h>
+ 
+ #include <linux/regulator/consumer.h>
+@@ -120,6 +127,8 @@
+ #define LCDICR_INT_CON	BIT(0)
+ 
+ #define LCDC_LCDISR	0x40
++#define LCDISR_GW_UDR_ERR	BIT(7)
++#define LCDISR_GW_EOF		BIT(5)
+ #define LCDISR_UDR_ERR	BIT(3)
+ #define LCDISR_ERR_RES	BIT(2)
+ #define LCDISR_EOF	BIT(1)
+@@ -128,7 +137,16 @@
+ #define IMXFB_LSCR1_DEFAULT 0x00120300
+ 
+ /* The graphic window, on the i.MX21 and i.MX27 */
++#define LCDC_LGWSAR	0x50
++#define LCDC_LGWSR	0x54
++#define LCDC_LGWVPWR	0x58
++#define LCDC_LGWPOR	0x5C
++#define LCDC_LGWPR	0x60
+ #define LCDC_LGWCR	0x64
++#define LGWCR_GWAV(x)	(((x) & 0xff) << 24)
++#define LGWCR_GWCKE	BIT(23)
++#define LGWCR_GWE	BIT(22)
++#define LCDC_LGWDCR	0x68
+ 
+ #define LCDC_LAUSCR	0x80
+ #define LAUSCR_AUS_MODE	BIT(31)
+@@ -193,8 +211,33 @@
+ 
+ 	struct regulator	*lcd_pwr;
+ 	int			lcd_pwr_enabled;
++
++	/* What LGWCR should hold: 0, off, unless the window's file says */
++	u32			lgwcr;
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++	struct imxfb_gw		*gw;
++#endif
++};
++
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++/* The window's place and setting, as its file writes them. */
++struct imxfb_gw_set {
++	unsigned int on, alpha, key_on, key, x, y, w, h, start;
+ };
+ 
++struct imxfb_gw {
++	struct imxfb_info	*fbi;
++	struct fb_info		*info;
++	struct fb_info		*screen;
++	dma_addr_t		dma;
++	unsigned int		size;
++	struct mutex		lock;
++	struct imxfb_gw_set	set;
++	unsigned int		underruns;
++	struct delayed_work	lease;
++};
++#endif
++
+ static const struct platform_device_id imxfb_devtype[] = {
+ 	{
+ 		.name = "imx1-fb",
+@@ -510,6 +553,26 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++static void imxfb_gw_program(struct imxfb_gw *gw)
++{
++	struct imxfb_info *fbi = gw->fbi;
++	struct imxfb_gw_set *set = &gw->set;
++	unsigned int bytes = gw->screen->var.bits_per_pixel / 8;
++	unsigned int stride = gw->screen->var.xres * bytes;
++
++	writel(gw->dma + set->start * bytes, fbi->regs + LCDC_LGWSAR);
++	writel(FIELD_PREP(SIZE_XMAX_MASK, set->w >> 4) | set->h,
++	       fbi->regs + LCDC_LGWSR);
++	writel(stride / 4, fbi->regs + LCDC_LGWVPWR);
++	writel(0, fbi->regs + LCDC_LGWPOR);
++	writel((set->x << 16) | set->y, fbi->regs + LCDC_LGWPR);
++	/* the stock Chumby kernel's DMA marks: high mark 3, trigger mark 8 */
++	writel(0x00030008, fbi->regs + LCDC_LGWDCR);
++	writel(fbi->lgwcr, fbi->regs + LCDC_LGWCR);
++}
++#endif
++
+ static int imxfb_enable_controller(struct imxfb_info *fbi)
+ {
+ 	int ret;
+@@ -519,6 +582,12 @@
+ 
+ 	pr_debug("Enabling LCD controller\n");
+ 
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++	/* HCLK is off here, the only time the window may be turned on. */
++	if (fbi->gw)
++		imxfb_gw_program(fbi->gw);
++#endif
++
+ 	writel(fbi->map_dma, fbi->regs + LCDC_SSA);
+ 
+ 	/* panning offset 0 (0 pixel offset)        */
+@@ -679,8 +748,24 @@
+ 	if (fbi->pwmr)
+ 		writel(fbi->pwmr, fbi->regs + LCDC_PWMR);
+ 	writel(fbi->lscr1, fbi->regs + LCDC_LSCR1);
+-	if (!is_imx1_fb(fbi))
+-		writel(0, fbi->regs + LCDC_LGWCR);
++	if (!is_imx1_fb(fbi)) {
++		/*
++		 * The window must have the screen's depth, and is only ever
++		 * made at the one the screen had first.
++		 */
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++		if (fbi->gw) {
++			mutex_lock(&fbi->gw->lock);
++			if (var->bits_per_pixel !=
++			    fbi->gw->info->var.bits_per_pixel) {
++				fbi->lgwcr = 0;
++				fbi->gw->set.on = 0;
++			}
++			mutex_unlock(&fbi->gw->lock);
++		}
++#endif
++		writel(fbi->lgwcr, fbi->regs + LCDC_LGWCR);
++	}
+ 
+ 	/* dmacr = 0 is no valid value, as we need DMA control marks. */
+ 	if (fbi->dmacr)
+@@ -692,6 +777,333 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++/*
++ * The graphic window, for the session's transitions: /dev/fb1, a plane the
++ * size of the panel with the screen's mode, blended over the screen, and
++ * /proc/driver/imxfb/window, root's, which sets it.
++ *
++ * It starts off. A write to the file is words of NAME=VALUE (any base), taken
++ * together or not at all: on, alpha, key_on, key (0xRRGGBB, six bits each), x,
++ * y, w, h (on the screen, as the controller can't clip: the manual gives the
++ * position as 0 to XMAX and YMAX, and the width in sixteens, neither ever 0)
++ * and start (the pixel at the window's top left, on a 32-bit boundary).
++ * Reading says all that, and how many frames underran.
++ *
++ * It doesn't stay on by itself. Closing a descriptor that was open for writing
++ * turns it off, however the holder ended, and so does 8 s with no write.
++ */
++#define IMXFB_GW_LEASE		(8 * HZ)
++/* A frame at the slowest panel this is for, 25 frames a second. */
++#define IMXFB_GW_FRAME_US	40000
++
++static void imxfb_gw_off(struct imxfb_gw *gw)
++{
++	struct imxfb_info *fbi = gw->fbi;
++
++	/* It may be turned off at any time (the manual, 26.2.23). */
++	gw->set.on = 0;
++	fbi->lgwcr = 0;
++	if (fbi->enabled)
++		writel(0, fbi->regs + LCDC_LGWCR);
++}
++
++/*
++ * Only SSA and POS are said to be double buffered, and they aren't the
++ * window's: its registers go in as the window, or the frame, ends. Status bits
++ * are set without the interrupt's enable, and cleared by reading.
++ */
++static void imxfb_gw_wait_frame(struct imxfb_gw *gw)
++{
++	struct imxfb_info *fbi = gw->fbi;
++	ktime_t give_up = ktime_add_us(ktime_get(), IMXFB_GW_FRAME_US);
++	/* What's set already happened before now: only the underruns count. */
++	u32 status = readl(fbi->regs + LCDC_LCDISR);
++
++	for (;;) {
++		if (status & (LCDISR_UDR_ERR | LCDISR_GW_UDR_ERR))
++			gw->underruns++;
++		if (ktime_after(ktime_get(), give_up))
++			return;
++		usleep_range(500, 1000);
++		status = readl(fbi->regs + LCDC_LCDISR);
++		if (status & (LCDISR_EOF | LCDISR_GW_EOF))
++			return;
++	}
++}
++
++static void imxfb_gw_apply(struct imxfb_gw *gw, const struct imxfb_gw_set *set)
++{
++	struct imxfb_info *fbi = gw->fbi;
++	bool was_on = gw->set.on;
++
++	gw->set = *set;
++	/* The key's three channels, of six bits, side by side. */
++	fbi->lgwcr = LGWCR_GWAV(set->alpha) |
++		     (((set->key >> 16) & 0x3f) << 12) |
++		     (((set->key >> 8) & 0x3f) << 6) | (set->key & 0x3f) |
++		     (set->key_on ? LGWCR_GWCKE : 0) | LGWCR_GWE;
++	if (!fbi->enabled)
++		return;
++	if (was_on) {
++		imxfb_gw_wait_frame(gw);
++		imxfb_gw_program(gw);
++		return;
++	}
++	/* It may only be turned on with the LCDC's HCLK off (26.2.23). */
++	clk_disable(fbi->clk_ahb);
++	imxfb_gw_program(gw);
++	clk_enable(fbi->clk_ahb);
++}
++
++static void imxfb_gw_lease_ended(struct work_struct *work)
++{
++	struct imxfb_gw *gw = container_of(to_delayed_work(work),
++					   struct imxfb_gw, lease);
++
++	mutex_lock(&gw->lock);
++	if (gw->set.on) {
++		dev_warn(gw->info->device, "graphic window left on; turning it off\n");
++		imxfb_gw_off(gw);
++	}
++	mutex_unlock(&gw->lock);
++}
++
++static int imxfb_gw_parse(struct imxfb_gw *gw, char *line,
++			  struct imxfb_gw_set *set)
++{
++	static const struct {
++		const char *name;
++		size_t at;
++	} fields[] = {
++#define FIELD(n) { #n, offsetof(struct imxfb_gw_set, n) }
++		FIELD(on), FIELD(alpha), FIELD(key_on), FIELD(key),
++		FIELD(x), FIELD(y), FIELD(w), FIELD(h), FIELD(start),
++#undef FIELD
++	};
++	struct fb_var_screeninfo *var = &gw->info->var;
++	unsigned int xres = var->xres, yres = var->yres;
++	char *word;
++
++	while ((word = strsep(&line, " \n"))) {
++		char *value = strchr(word, '=');
++		unsigned int i;
++
++		if (!*word)
++			continue;
++		if (!value)
++			return -EINVAL;
++		*value++ = 0;
++		for (i = 0; i < ARRAY_SIZE(fields); i++)
++			if (!strcmp(word, fields[i].name))
++				break;
++		if (i == ARRAY_SIZE(fields) ||
++		    kstrtouint(value, 0, (void *)set + fields[i].at))
++			return -EINVAL;
++	}
++	if (set->alpha > 0xff || set->key > 0x3f3f3f || set->x >= xres ||
++	    set->y >= yres || !set->w || !set->h || (set->w & 15) ||
++	    set->w > xres - set->x || set->h > yres - set->y ||
++	    (set->start * (var->bits_per_pixel / 8)) & 3 ||
++	    set->start > xres * yres ||
++	    (set->h - 1) * xres + set->w > xres * yres - set->start)
++		return -EINVAL;
++	return 0;
++}
++
++static ssize_t imxfb_gw_write(struct file *file, const char __user *ubuf,
++			      size_t count, loff_t *ppos)
++{
++	struct imxfb_gw *gw = pde_data(file_inode(file));
++	struct imxfb_gw_set set;
++	char buf[128];
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = 0;
++
++	mutex_lock(&gw->lock);
++	set = gw->set;
++	ret = imxfb_gw_parse(gw, buf, &set);
++	if (ret)
++		goto out;
++	if (!set.on) {
++		imxfb_gw_off(gw);
++		goto out;
++	}
++	if (gw->screen->var.bits_per_pixel != gw->info->var.bits_per_pixel) {
++		imxfb_gw_off(gw);
++		ret = -EINVAL;
++		goto out;
++	}
++	if (memcmp(&set, &gw->set, sizeof(set)))
++		imxfb_gw_apply(gw, &set);
++	mod_delayed_work(system_wq, &gw->lease, IMXFB_GW_LEASE);
++out:
++	mutex_unlock(&gw->lock);
++	return ret ? ret : count;
++}
++
++static int imxfb_gw_show(struct seq_file *m, void *v)
++{
++	struct imxfb_gw *gw = m->private;
++	struct imxfb_gw_set *set = &gw->set;
++
++	mutex_lock(&gw->lock);
++	seq_printf(m, "on=%u alpha=%u key_on=%u key=0x%06x x=%u y=%u w=%u h=%u start=%u underruns=%u\n",
++		   set->on, set->alpha, set->key_on, set->key, set->x, set->y,
++		   set->w, set->h, set->start, gw->underruns);
++	mutex_unlock(&gw->lock);
++	return 0;
++}
++
++static int imxfb_gw_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, imxfb_gw_show, pde_data(inode));
++}
++
++static int imxfb_gw_release(struct inode *inode, struct file *file)
++{
++	struct imxfb_gw *gw = pde_data(inode);
++
++	if (file->f_mode & FMODE_WRITE) {
++		mutex_lock(&gw->lock);
++		imxfb_gw_off(gw);
++		mutex_unlock(&gw->lock);
++	}
++	return single_release(inode, file);
++}
++
++static const struct proc_ops imxfb_gw_proc_ops = {
++	.proc_open	= imxfb_gw_open,
++	.proc_read_iter	= seq_read_iter,
++	.proc_write	= imxfb_gw_write,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= imxfb_gw_release,
++};
++
++static int imxfb_gw_check_var(struct fb_var_screeninfo *var,
++			      struct fb_info *info)
++{
++	u32 activate = var->activate;
++
++	*var = info->var;
++	var->activate = activate;
++	return 0;
++}
++
++static const struct fb_ops imxfb_gw_ops = {
++	.owner		= THIS_MODULE,
++	FB_DEFAULT_IOMEM_OPS,
++	.fb_check_var	= imxfb_gw_check_var,
++	.fb_setcolreg	= imxfb_setcolreg,
++};
++
++static int imxfb_gw_probe(struct platform_device *pdev, struct fb_info *info)
++{
++	struct imxfb_info *fbi = info->par;
++	struct proc_dir_entry *dir;
++	struct imxfb_gw *gw;
++	struct fb_info *gwi;
++	int ret;
++
++	gw = devm_kzalloc(&pdev->dev, sizeof(*gw), GFP_KERNEL);
++	gwi = framebuffer_alloc(0, &pdev->dev);
++	if (!gw || !gwi) {
++		ret = -ENOMEM;
++		goto failed_alloc;
++	}
++	gwi->pseudo_palette = devm_kcalloc(&pdev->dev, 16, sizeof(u32),
++					   GFP_KERNEL);
++	if (!gwi->pseudo_palette) {
++		ret = -ENOMEM;
++		goto failed_alloc;
++	}
++	gwi->par = fbi;
++	gwi->fbops = &imxfb_gw_ops;
++	gwi->flags = info->flags;
++	gwi->fix = info->fix;
++	gwi->var = info->var;
++	gwi->var.xoffset = 0;
++	gwi->var.yoffset = 0;
++
++	gw->fbi = fbi;
++	gw->info = gwi;
++	gw->screen = info;
++	gw->size = PAGE_ALIGN(gwi->fix.line_length * gwi->var.yres);
++	gwi->screen_buffer = dma_alloc_wc(&pdev->dev, gw->size, &gw->dma,
++					  GFP_KERNEL);
++	if (!gwi->screen_buffer) {
++		ret = -ENOMEM;
++		goto failed_alloc;
++	}
++	/* The picture must lie within 4 MB, A[31:22] fixed (26.2.18). */
++	if ((gw->dma ^ (gw->dma + gw->size - 1)) >> 22) {
++		ret = -ENOMEM;
++		goto failed_cmap;
++	}
++	memset(gwi->screen_buffer, 0, gw->size);
++	gwi->fix.smem_start = gw->dma;
++	gwi->fix.smem_len = gwi->fix.line_length * gwi->var.yres;
++
++	ret = fb_alloc_cmap(&gwi->cmap, 256, 0);
++	if (ret < 0)
++		goto failed_cmap;
++
++	mutex_init(&gw->lock);
++	INIT_DELAYED_WORK(&gw->lease, imxfb_gw_lease_ended);
++	gw->set.w = gwi->var.xres;
++	gw->set.h = gwi->var.yres;
++	gw->set.alpha = 0xff;
++
++	ret = register_framebuffer(gwi);
++	if (ret < 0)
++		goto failed_register;
++
++	dir = proc_mkdir("driver/imxfb", NULL);
++	if (!dir || !proc_create_data("window", 0600, dir, &imxfb_gw_proc_ops, gw)) {
++		ret = -ENOMEM;
++		goto failed_proc;
++	}
++	/* Off, as patch 0019 has kept it, and from now on programmed so. */
++	fbi->gw = gw;
++	return 0;
++
++failed_proc:
++	remove_proc_subtree("driver/imxfb", NULL);
++	unregister_framebuffer(gwi);
++failed_register:
++	fb_dealloc_cmap(&gwi->cmap);
++failed_cmap:
++	dma_free_wc(&pdev->dev, gw->size, gwi->screen_buffer, gw->dma);
++failed_alloc:
++	if (gwi)
++		framebuffer_release(gwi);
++	return ret;
++}
++
++static void imxfb_gw_remove(struct imxfb_info *fbi)
++{
++	struct imxfb_gw *gw = fbi->gw;
++
++	if (!gw)
++		return;
++	remove_proc_subtree("driver/imxfb", NULL);
++	cancel_delayed_work_sync(&gw->lease);
++	mutex_lock(&gw->lock);
++	imxfb_gw_off(gw);
++	mutex_unlock(&gw->lock);
++	fbi->gw = NULL;
++	unregister_framebuffer(gw->info);
++	fb_dealloc_cmap(&gw->info->cmap);
++	dma_free_wc(gw->info->device, gw->size, gw->info->screen_buffer, gw->dma);
++	framebuffer_release(gw->info);
++}
++#endif
++
+ static int imxfb_init_fbinfo(struct platform_device *pdev)
+ {
+ 	struct fb_info *info = platform_get_drvdata(pdev);
+@@ -1044,6 +1456,14 @@
+ 		goto failed_lcd;
+ 	}
+ 
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++	if (!is_imx1_fb(fbi)) {
++		ret = imxfb_gw_probe(pdev, info);
++		if (ret)
++			dev_warn(&pdev->dev, "no graphic window: %d\n", ret);
++	}
++#endif
++
+ 	imxfb_enable_controller(fbi);
+ 
+ 	return 0;
+@@ -1065,6 +1485,9 @@
+ 
+ 	imxfb_disable_controller(fbi);
+ 
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++	imxfb_gw_remove(fbi);
++#endif
+ 	unregister_framebuffer(info);
+ 	fb_dealloc_cmap(&info->cmap);
+ 	dma_free_wc(&pdev->dev, fbi->map_size, info->screen_buffer,
