@@ -355,7 +355,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 +	}
 +	if (memcmp(&set, &gw->set, sizeof(set)))
 +		imxfb_gw_apply(gw, &set);
-+	mod_delayed_work(system_wq, &gw->lease, IMXFB_GW_LEASE);
++	mod_delayed_work(system_percpu_wq, &gw->lease, IMXFB_GW_LEASE);
 +out:
 +	mutex_unlock(&gw->lock);
 +	return ret ? ret : count;

@@ -42,10 +42,7 @@ window=/proc/driver/imxfb/window
 ex() { emu exec "$@" || emu exec "$@"; }
 window_off() {
   s=$(ex cat "$window") || fail "no $window"
-  case $s in
-  *on=0\ *) ;;
-  *) fail "the window isn't off ($1): $s" ;;
-  esac
+  echo "$s" | grep -q '^on=0 ' || fail "the window isn't off ($1): $s"
 }
 # The picture on the screen is fb0's and nothing else: the window isn't showing.
 # Home's top row can change as this looks; a few tries.
@@ -82,6 +79,12 @@ burst() {
     n=$((n + 1))
     sleep 0.05
   done
+}
+# Until the session has done with the Nth transition, and the console is quiet:
+# a line typed as it logs can lose characters.
+played_out() {
+  wait_count 'neochumby: the overlay after that' "$1" "transition $1 didn't end"
+  sleep 1
 }
 wait_count() {
   i=0
@@ -125,12 +128,14 @@ for effect in crossfade slide iris blinds tiles dissolve pixelate melt glitch cr
   played=$((played + 1))
   wait_count 'neochumby: transition home -> clock: ' "$played" "$effect didn't play into clock"
   wait "$shots"
+  played_out $((played * 2 - 1))
   emu wait screen $((10 * slow)) || true
   emu shot "$out/$effect-clock-after.png"
   window_off "after $effect"
   # Back: a tap quits clock. Home's text is steady enough to compare.
   emu tap 160 120
   wait_count 'neochumby: transition clock -> home: ' "$played" "$effect didn't play back to home"
+  played_out $((played * 2))
   emu wait screen $((10 * slow)) || true
   emu shot "$out/$effect-home-after.png"
   window_off "after $effect, back"
@@ -176,16 +181,16 @@ window_off "after what it refused"
 emu exec sh -c "(exec 3>$window; echo on=1 alpha=255 >&3; sleep 30) >/dev/null 2>&1 &" > /dev/null
 sleep 2
 s=$(emu exec cat "$window")
-case $s in *on=1\ *) ;; *) fail "the window didn't come on by hand: $s" ;; esac
+echo "$s" | grep -q '^on=1 ' || fail "the window didn't come on by hand: $s"
 emu shot "$out/held-on.png"
 i=0
-until emu exec cat "$window" | grep -q 'on=0 '; do
+until emu exec cat "$window" | grep -q '^on=0 '; do
   i=$((i + 1))
-  [ "$i" -lt $((10 * slow)) ] || fail "the window outlived its lease"
-  sleep 2
+  [ "$i" -lt 12 ] || fail "the window outlived its lease"
+  sleep 1
 done
 emu shot "$out/lease-ended.png"
-ex dmesg | grep -q 'graphic window left on' || fail "no word of the lease ending"
+ex sh -c 'dmesg | grep -c "window left o[n]"' | grep -q '^[1-9]' || fail "no word of the lease ending"
 screen_is_fb0 "after the lease"
 
 step "the screen changes depth under it"
@@ -199,7 +204,7 @@ if emu exec sh -c "exec 3>$window; echo on=1 >&3" > /dev/null 2>&1; then
   fail "the kernel put the window over 8 bits"
 fi
 emu exec sh -c "echo 16 > $bpp"
-case $s in *on=0\ *) ;; *) fail "the window stayed on over 8 bits: $s" ;; esac
+echo "$s" | grep -q '^on=0 ' || fail "the window stayed on over 8 bits: $s"
 sleep 6
 window_off "after the depth changed"
 
