@@ -1,14 +1,21 @@
-//! The effects: each draws the frame `t` of the way from one screen to the
-//! other, `t` from 0 (all `from`) to [`T1`] (all `to`). Integer arithmetic
-//! only, and whole spans copied where they can be: the ARM926 has no FPU,
-//! and a frame should take a few milliseconds of its 266 MHz.
+//! The effects: each takes `t` from 0 (all `from`) to [`T1`] (all `to`).
+//! Integer arithmetic only: the ARM926 has no FPU.
+//!
+//! Five use the LCD controller's overlay itself, and the live app beneath it
+//! shows through, so nothing is drawn but what changes
+//! ([`Effect::is_hardware`]): crossfade (its alpha), slide (where the window
+//! is), iris, blinds and tiles (the colour key, painted where the old screen
+//! has gone). The rest draw whole frames in software.
+
+use neochumby_sys::overlay::{self, Command, Fill, KEY, Place};
 
 pub const W: usize = 320;
 pub const H: usize = 240;
 /// The whole of `t`.
 pub const T1: u32 = 1024;
 
-pub const ALL: &[&str] = &["slide", "iris", "dissolve", "pixelate", "blinds", "melt", "glitch", "crt", "tiles"];
+pub const ALL: &[&str] =
+    &["crossfade", "slide", "iris", "dissolve", "pixelate", "blinds", "melt", "glitch", "crt", "tiles"];
 
 const WHITE: u16 = 0xffff;
 const BLACK: u16 = 0;
@@ -84,36 +91,43 @@ const BAYER: [[u8; 8]; 8] = [
 ];
 
 pub enum Effect {
-    /// The new screen pushes the old one off, leftwards; rightwards back to
-    /// the app list.
+    /// The old screen fading out over the new app: the window's alpha.
+    Crossfade,
+    /// The old screen slid off, leftwards, or rightwards back to the app
+    /// list, uncovering the new one, which holds still. The window moves in
+    /// steps of 16 pixels, as its width must.
     Slide { back: bool },
-    /// A circle opening from the middle, with a glowing rim.
-    Iris,
+    /// A circle opening from the middle, with a glowing rim: the colour key.
+    Iris { reached: u32 },
     /// Pixel by pixel in an ordered dither, each spark as it turns.
     Dissolve,
     /// Blocks growing to 16 pixels, then shrinking on the new screen.
     Pixelate,
-    /// Venetian blinds, opening top to bottom.
-    Blinds,
+    /// Venetian blinds, opening top to bottom: the colour key.
+    Blinds { open: [usize; H / BAND] },
     /// The old screen melts down the new one, column by column.
     Melt { delay: Vec<u32> },
     /// Torn lines and split colour, worst at the cut.
     Glitch { rng: Rng },
     /// An old television switched off, then on.
     Crt,
-    /// Tiles flipping over in a diagonal wave.
-    Tiles,
+    /// Tiles opening from their middles in a diagonal wave: the colour key.
+    Tiles { open: Vec<u8> },
 }
+
+const BAND: usize = 20;
+const TILE: usize = 40;
 
 impl Effect {
     /// `name`, one of [`ALL`], into the app `to`.
     pub fn new(name: &str, to: &str, rng: &mut Rng) -> Effect {
         match name {
+            "crossfade" => Effect::Crossfade,
             "slide" => Effect::Slide { back: to == "home" },
-            "iris" => Effect::Iris,
+            "iris" => Effect::Iris { reached: 0 },
             "dissolve" => Effect::Dissolve,
             "pixelate" => Effect::Pixelate,
-            "blinds" => Effect::Blinds,
+            "blinds" => Effect::Blinds { open: [0; H / BAND] },
             "melt" => {
                 // Two-pixel columns, each starting a little before or after
                 // its neighbour.
@@ -127,72 +141,121 @@ impl Effect {
             }
             "glitch" => Effect::Glitch { rng: Rng(rng.next() | 1) },
             "crt" => Effect::Crt,
-            _ => Effect::Tiles,
+            _ => Effect::Tiles { open: vec![0; (W / TILE) * (H / TILE)] },
         }
     }
 
     /// How long it plays.
     pub fn millis(&self) -> u32 {
         match self {
-            Effect::Slide { .. } | Effect::Iris => 600,
+            Effect::Slide { .. } | Effect::Iris { .. } => 600,
             Effect::Glitch { .. } => 700,
             Effect::Melt { .. } | Effect::Crt => 1000,
             _ => 800,
         }
     }
 
-    pub fn render(&mut self, t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
+    /// Whether it works the overlay rather than drawing frames.
+    pub fn is_hardware(&self) -> bool {
+        matches!(
+            self,
+            Effect::Crossfade
+                | Effect::Slide { .. }
+                | Effect::Iris { .. }
+                | Effect::Blinds { .. }
+                | Effect::Tiles { .. }
+        )
+    }
+
+    /// Appends the records of the frame at `t` to `out`, using `px` for
+    /// a frame drawn in software.
+    pub fn frame(&mut self, t: u32, from: &[u16], to: &[u16], px: &mut Pixels, out: &mut Vec<u8>) {
         match self {
-            Effect::Slide { back } => slide(ease(t), *back, from, to, out),
-            Effect::Iris => iris(ease(t), from, to, out),
+            Effect::Crossfade => Command::Alpha((255 - t.min(T1) * 255 / T1) as u8).write(out),
+            Effect::Slide { back } => slide(ease(t), *back, out),
+            Effect::Iris { reached } => iris(ease(t), reached, out),
+            Effect::Blinds { open } => blinds(t, open, out),
+            Effect::Tiles { open } => tiles(t, open, out),
+            _ => {
+                self.render(t, from, to, &mut px.out);
+                for (b, p) in px.bytes.as_chunks_mut::<2>().0.iter_mut().zip(&px.out) {
+                    *b = p.to_le_bytes();
+                }
+                Command::Frame(&px.bytes).write(out);
+            }
+        }
+        Command::Show.write(out);
+    }
+
+    fn render(&mut self, t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
+        match self {
             Effect::Dissolve => dissolve(t, from, to, out),
             Effect::Pixelate => pixelate(t, from, to, out),
-            Effect::Blinds => blinds(t, from, to, out),
             Effect::Melt { delay } => melt(t, delay, from, to, out),
             Effect::Glitch { rng } => glitch(t, rng, from, to, out),
             Effect::Crt => crt(t, from, to, out),
-            Effect::Tiles => tiles(t, from, to, out),
+            _ => {}
         }
     }
 }
 
-fn slide(t: u32, back: bool, from: &[u16], to: &[u16], out: &mut [u16]) {
-    let off = (t as usize * W / T1 as usize).min(W);
-    for y in 0..H {
-        let (f, n, o) = (row(from, y), row(to, y), &mut out[y * W..(y + 1) * W]);
-        if back {
-            o[..off].copy_from_slice(&n[W - off..]);
-            o[off..].copy_from_slice(&f[..W - off]);
-        } else {
-            o[..W - off].copy_from_slice(&f[off..]);
-            o[W - off..].copy_from_slice(&n[..off]);
-        }
+/// What a software frame is drawn in.
+pub struct Pixels {
+    out: Vec<u16>,
+    bytes: Vec<u8>,
+}
+
+impl Pixels {
+    pub fn new() -> Pixels {
+        Pixels { out: vec![0; W * H], bytes: vec![0; overlay::FRAME] }
     }
 }
 
-fn iris(t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
+fn fill(out: &mut Vec<u8>, x: usize, y: usize, w: usize, h: usize, colour: u16) {
+    if w > 0 && h > 0 {
+        Command::Fill(Fill { x: x as u16, y: y as u16, w: w as u16, h: h as u16, colour }).write(out);
+    }
+}
+
+/// The window can't be partly off the screen, nor empty: it shrinks, showing
+/// the rest of the picture, and at the end it's made transparent.
+fn slide(t: u32, back: bool, out: &mut Vec<u8>) {
+    // In whole steps of the width's 16 pixels.
+    let off = (t as usize * W / T1 as usize).min(W) & !15;
+    if off == W {
+        Command::Alpha(0).write(out);
+        return;
+    }
+    let w = (W - off) as u16;
+    let place = if back {
+        Place { x: off as u16, y: 0, w, h: H as u16, start: 0 }
+    } else {
+        Place { x: 0, y: 0, w, h: H as u16, start: off as u32 }
+    };
+    Command::Place(place).write(out);
+}
+
+fn iris(t: u32, reached: &mut u32, out: &mut Vec<u8>) {
     const RIM: u32 = 4;
     // Past the corners, rim and all, at the end.
     let reach = ((W * W + H * H) / 4).isqrt() as u32 + RIM + 1;
     let r = t * reach / T1;
-    out.copy_from_slice(from);
     if t == 0 {
         return;
     }
-    let (cx, cy) = (W as i32 / 2, H as i32 / 2);
+    Command::Key(true).write(out);
+    let (cx, cy) = (W / 2, H as i32 / 2);
+    let was = std::mem::replace(reached, r);
     for y in 0..H {
         let dy = (y as i32 - cy).unsigned_abs();
-        let o = &mut out[y * W..(y + 1) * W];
-        let half = |r: u32| (r * r).checked_sub(dy * dy).map(|s| s.isqrt() as i32);
-        let span = |h: i32| ((cx - h).max(0) as usize, ((cx + h).min(W as i32)) as usize);
-        if let Some(h) = half(r + RIM) {
-            let (a, b) = span(h);
-            o[a..b].fill(GLOW);
-        }
-        if let Some(h) = half(r) {
-            let (a, b) = span(h);
-            o[a..b].copy_from_slice(&row(to, y)[a..b]);
-        }
+        let half = |r: u32| (r * r).checked_sub(dy * dy).map_or(0, |s| s.isqrt() as usize).min(W / 2);
+        let (rim, open, opened) = (half(r + RIM), half(r), half(was));
+        // From the rim's edge in: its glow, then the newly opened, each side.
+        // What's already open isn't touched.
+        fill(out, cx - rim, y, rim - open, 1, GLOW);
+        fill(out, cx + open, y, rim - open, 1, GLOW);
+        fill(out, cx - open, y, open - opened, 1, KEY);
+        fill(out, cx + opened, y, open - opened, 1, KEY);
     }
 }
 
@@ -229,20 +292,23 @@ fn pixelate(t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
     }
 }
 
-fn blinds(t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
-    const BAND: usize = 20;
-    let bands = H / BAND;
+fn blinds(t: u32, opened: &mut [usize], out: &mut Vec<u8>) {
+    let bands = opened.len();
+    if t > 0 {
+        Command::Key(true).write(out);
+    }
     // Each opens over half the time, the last starting half way.
-    for i in 0..bands {
+    for (i, was) in opened.iter_mut().enumerate() {
         let start = i as u32 * (T1 / 2) / (bands as u32 - 1);
         let open = ease(window(t, start, T1 / 2)) as usize * BAND / T1 as usize;
+        // Opening from the middle of the slat outwards.
         for j in 0..BAND {
-            let y = i * BAND + j;
-            // Opening from the middle of the slat outwards.
-            let shown = (2 * j as isize + 1 - BAND as isize).unsigned_abs() < open;
-            let src = if shown { to } else { from };
-            out[y * W..(y + 1) * W].copy_from_slice(row(src, y));
+            let d = (2 * j as isize + 1 - BAND as isize).unsigned_abs();
+            if d < open && d >= *was {
+                fill(out, 0, i * BAND + j, W, 1, KEY);
+            }
         }
+        *was = open.max(*was);
     }
 }
 
@@ -328,26 +394,25 @@ fn squash(src: &[u16], h: usize, w: usize, k: u32, out: &mut [u16]) {
     }
 }
 
-fn tiles(t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
-    const TILE: usize = 40;
+fn tiles(t: u32, opened: &mut [u8], out: &mut Vec<u8>) {
     let (cols, rows) = (W / TILE, H / TILE);
     let flip = T1 * 2 / 5;
-    out.fill(BLACK);
+    if t > 0 {
+        Command::Key(true).write(out);
+    }
     for ty in 0..rows {
         for tx in 0..cols {
             // Corner to corner, each tile over 2/5 of the time.
             let start = ((tx + ty) as u32) * (T1 - flip) / ((cols + rows - 2) as u32);
-            let p = ease(window(t, start, flip));
-            // Edge on half way: the old face narrowing, then the new one
-            // widening.
-            let (src, k) = if p < T1 / 2 { (from, T1 - p * 2) } else { (to, p * 2 - T1) };
-            let w = (TILE * k as usize / T1 as usize).max(if k > 0 { 1 } else { 0 });
-            let (x0, y0) = (tx * TILE + (TILE - w) / 2, ty * TILE);
-            for y in y0..y0 + TILE {
-                for (i, p) in out[y * W + x0..y * W + x0 + w].iter_mut().enumerate() {
-                    // The face, squeezed into its width.
-                    *p = src[y * W + tx * TILE + i * TILE / w.max(1)];
-                }
+            let open = ease(window(t, start, flip)) as usize * (TILE / 2) / T1 as usize;
+            let was = &mut opened[ty * cols + tx];
+            let done = *was as usize;
+            if open > done {
+                // Both sides of the slit in the tile's middle, widening.
+                let mid = tx * TILE + TILE / 2;
+                fill(out, mid - open, ty * TILE, open - done, TILE, KEY);
+                fill(out, mid + done, ty * TILE, open - done, TILE, KEY);
+                *was = open as u8;
             }
         }
     }
@@ -357,22 +422,107 @@ fn tiles(t: u32, from: &[u16], to: &[u16], out: &mut [u16]) {
 mod tests {
     use super::*;
 
+    /// The overlay and the window as the session and controller keep them,
+    /// composited over a live `to`.
+    struct Model {
+        overlay: Vec<u16>,
+        place: Place,
+        alpha: u8,
+        key: bool,
+    }
+
+    impl Model {
+        fn new(from: &[u16]) -> Model {
+            Model { overlay: from.to_vec(), place: Place::FULL, alpha: 255, key: false }
+        }
+
+        fn run(&mut self, mut b: &[u8]) {
+            while !b.is_empty() {
+                let (c, n) = overlay::next(b).unwrap().expect("whole records");
+                match c {
+                    Command::Frame(px) => {
+                        for (o, p) in self.overlay.iter_mut().zip(px.as_chunks::<2>().0) {
+                            *o = u16::from_le_bytes(*p);
+                        }
+                    }
+                    Command::Fill(f) => {
+                        assert!(f.check(), "{f:?}");
+                        for y in f.y as usize..(f.y + f.h) as usize {
+                            self.overlay[y * W + f.x as usize..y * W + (f.x + f.w) as usize].fill(f.colour);
+                        }
+                    }
+                    Command::Place(p) => {
+                        assert!(p.check(), "{p:?}");
+                        self.place = p;
+                    }
+                    Command::Alpha(a) => self.alpha = a,
+                    Command::Key(on) => self.key = on,
+                    Command::Show => {}
+                }
+                b = &b[n..];
+            }
+        }
+
+        /// Exact only at alpha 0 and 255, all the tests need.
+        fn screen(&self, to: &[u16]) -> Vec<u16> {
+            let mut s = to.to_vec();
+            if self.alpha == 0 {
+                return s;
+            }
+            let p = self.place;
+            for y in 0..p.h as usize {
+                for x in 0..p.w as usize {
+                    let c = self.overlay[p.start as usize + y * W + x];
+                    if !(self.key && c == KEY) {
+                        s[(p.y as usize + y) * W + p.x as usize + x] = c;
+                    }
+                }
+            }
+            s
+        }
+    }
+
     #[test]
     fn every_effect_starts_on_one_screen_and_ends_on_the_other() {
-        let from: Vec<u16> = (0..W * H).map(|i| (i * 7) as u16 | 1).collect();
+        let from: Vec<u16> = (0..W * H).map(|i| overlay::clear_of_key((i * 7) as u16 | 1)).collect();
         let to: Vec<u16> = (0..W * H).map(|i| (i * 13) as u16 & !1).collect();
         let mut rng = Rng(12345);
+        let mut px = Pixels::new();
         for name in ALL {
             for dest in ["doom", "home"] {
+                // In order, as a transition plays: the hardware's effects
+                // only paint what changes.
                 let mut fx = Effect::new(name, dest, &mut rng);
-                let mut out = vec![0; W * H];
-                fx.render(T1, &from, &to, &mut out);
-                assert!(out == to, "{name} into {dest} ends on the new screen");
-                for t in (0..T1).step_by(37) {
-                    fx.render(t, &from, &to, &mut out);
+                let mut model = Model::new(&from);
+                let mut out = Vec::new();
+                fx.frame(0, &from, &to, &mut px, &mut out);
+                model.run(&out);
+                assert!(model.screen(&to) == from, "{name} into {dest} starts on the old screen");
+                for t in (37..T1).step_by(37) {
+                    out.clear();
+                    fx.frame(t, &from, &to, &mut px, &mut out);
+                    model.run(&out);
                 }
-                fx.render(0, &from, &to, &mut out);
-                assert!(out == from, "{name} into {dest} starts on the old screen");
+                out.clear();
+                fx.frame(T1, &from, &to, &mut px, &mut out);
+                model.run(&out);
+                assert!(model.screen(&to) == to, "{name} into {dest} ends on the new screen");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hardware_effects_send_less_than_a_frame() {
+        let (from, to) = (vec![1u16; W * H], vec![2u16; W * H]);
+        let mut rng = Rng(1);
+        let mut px = Pixels::new();
+        for name in ["crossfade", "slide", "iris", "blinds", "tiles"] {
+            let mut fx = Effect::new(name, "doom", &mut rng);
+            assert!(fx.is_hardware());
+            for t in (0..=T1).step_by(40) {
+                let mut out = Vec::new();
+                fx.frame(t, &from, &to, &mut px, &mut out);
+                assert!(out.len() < overlay::FRAME / 4, "{name} at {t}: {}", out.len());
             }
         }
     }

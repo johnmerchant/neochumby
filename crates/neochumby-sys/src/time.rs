@@ -28,6 +28,16 @@ pub fn monotonic() -> Duration {
     Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.clamp(0, 999_999_999) as u32)
 }
 
+/// The CPU this thread has used, from CLOCK_THREAD_CPUTIME_ID.
+#[allow(deprecated)]
+pub fn thread_cpu() -> Duration {
+    // SAFETY: as for `monotonic`: zero is a valid timespec.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: as for `monotonic`, with a clock Linux has had since 2.6.12.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.clamp(0, 999_999_999) as u32)
+}
+
 /// The wall clock (CLOCK_REALTIME) now, in seconds since the epoch.
 #[allow(deprecated)]
 pub fn wall_clock() -> i64 {

@@ -60,7 +60,7 @@ is Linux 7 (`dist/`).
 | `apps/aquarium` | AQUARIUM: [asciiquarium-rs](https://github.com/cablehead/asciiquarium-rs) (beef5b7, a submodule), asciiquarium in Rust, until tapped | GPL-2.0-or-later |
 | `apps/genact` | GENACT: [genact](https://github.com/svenstaro/genact) (1.6.0, from crates.io), looking busy, until tapped | MIT |
 | `apps/ttfx` | TTFX: [ttfx](https://github.com/omacom/ttfx) (v0.5.1, a submodule), [TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects) by ChrisBuilds in Rust: "neochumby" and the time and date, through one effect after another, in Spleen 6x12, until tapped; Linux 5.9 and later | MIT (TerminalTextEffects' copyright kept in its LICENSE and NOTICE) |
-| `apps/transitions` | TRANSITIONS: nine animations between apps (slide, iris, dissolve, pixelate, blinds, melt, glitch, CRT, tiles), for `transition=transitions` | MIT |
+| `apps/transitions` | TRANSITIONS: ten animations between apps (crossfade, slide, iris, blinds and tiles with the LCD controller's overlay; dissolve, pixelate, melt, glitch and CRT drawn), and the overlay they need is `FB_IMX_GRAPHIC_WINDOW` in the dist kernel, for `transition=transitions` | MIT |
 | `apps/quake` | neochumby-quake: id's WinQuake software renderer ([id-Software/Quake](https://github.com/id-Software/Quake), a submodule), made fast on the ARM926 (below) | GPL-2.0-or-later |
 | `boot/userhook2` | The boot hook | MIT |
 | `tools/` | The cross-compiling wrappers and `deploy` | MIT |
@@ -236,14 +236,15 @@ An app can use any of these keys:
   ([CONTRIBUTING](CONTRIBUTING.md#writing-an-airplay-frontend)).
 - **`transition`:** a binary that animates the switch from one app to the
   next, when this Chumby's settings name its app (`neochumbyd set NAME
-  transition=<app>`, else `transition=` in `/psp/neochumby.conf`; unset,
-  apps switch with no animation). As one app leaves, the session holds its
-  screen in the LCD controller's overlay (`/dev/fb1`) while the next app
-  draws underneath, then runs the binary, jailed as its app, with both
-  pictures on stdin (each 320x240 RGB565, little-endian), and shows each
-  frame it writes to stdout in the overlay, for up to 3 seconds. It needs a
-  kernel with the overlay: the stock 2.6.16 one and dist 5.9.16 have it.
-  [`apps/transitions`](apps/transitions) is one, with nine effects.
+  transition=<app>`, else `transition=` in the stick's
+  `neochumby/state/neochumby.conf`; unset, apps switch with no animation). As
+  one app leaves, the session holds its screen in the LCD controller's overlay
+  (`/dev/fb1`) while the next app draws underneath, then runs the binary, jailed
+  as its app, with both pictures on stdin (each 320x240 RGB565, little-endian).
+  What it writes to stdout (whole frames, or the overlay's alpha, place and
+  colour key: [CONTRIBUTING](CONTRIBUTING.md#transitions)) is done for up to 3
+  seconds, and the overlay then goes off. `transition_effect=<name>` passes it a
+  name. [`apps/transitions`](apps/transitions) is one, with ten effects.
 
 ## Building
 

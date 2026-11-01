@@ -391,7 +391,8 @@ fn session() {
         None => eprintln!("neochumby: no player here (player = true in a manifest)"),
     }
     let transition = transition::choose(&all, chosen(settings.transition.as_deref(), local_transition.as_deref()));
-    let transitions = transition.and_then(|t| transition::Transitions::new(t, &root, Default::default()));
+    let effect = settings.other.iter().find(|(k, _)| k == "transition_effect").map(|(_, v)| v.clone());
+    let transitions = transition.and_then(|t| transition::Transitions::new(t, &root, Default::default(), effect));
     // The owner's font and colours for text-mode apps, as `start` is
     // chosen: names, checked as each terminal opens.
     let setting = |key: &str| {
