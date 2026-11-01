@@ -24,6 +24,8 @@ the settings.
          [--fast]                 -icount: emulated time runs ahead while
                                   the Chumby is idle (boots in seconds; a
                                   hold lasts longer in emulated time)
+         [--machine-prop K=V]     one of the machine's properties
+                                  (handoff=on, in a QEMU that has it)
          [--audio WAV]            the speaker's sound recorded to WAV
                                   (QEMU's wav audiodev, whose header's
                                   sizes stay zero: the samples follow its
@@ -40,6 +42,8 @@ the settings.
   dev/emulate button down|up|press  the top button
   dev/emulate shot OUT.png        the screen
   dev/emulate pixel X Y           one pixel, as #rrggbb
+  dev/emulate screen-sha256       the screen's RGB565, little-endian, hashed:
+                                  sha256sum of /dev/fb0 if it's what shows
   dev/emulate compare [--min F] [--wait SECS] [--want RE] [--mask X,Y,W,H]
                   RAW ...         which 320x240 RGB565 picture the screen is
                                   most like, and the share of its pixels
@@ -142,6 +146,8 @@ such as where your firmware is, can go in ~/.config/neochumby/env.local,
 shared by every checkout, or in the checkout's .env.local, which wins.
 """
 
+import array
+import hashlib
 import os
 import re
 import shlex
@@ -494,7 +500,7 @@ def cmd_start(state, opts, tree):
             shutil.rmtree(kept, ignore_errors=True)
             os.makedirs(kept)
         make_stick(stick, tree, profile, opts.get("psp"), opts.get("binds"), opts.get("size"), kept=kept)
-    props, extra = {}, []
+    props, extra = dict(opts.get("machine_props") or {}), []
     if opts.get("audio"):
         props["audiodev"] = "speaker"
         extra = ["-audiodev", f"wav,id=speaker,path={os.path.abspath(opts['audio'])}"]
@@ -813,11 +819,17 @@ def main(argv):
             "append": flag(args, "--append"),
             "qemu": flag(args, "--qemu"),
             "audio": flag(args, "--audio"),
+            "machine_props": [],
             "fast": "--fast" in args,
             "build": "--build" in args,
             "no_fetch": "--no-fetch" in args,
         }
         args = [a for a in args if a not in ("--fast", "--boot", "--build", "--no-fetch")]
+        while "--machine-prop" in args:
+            k, _, v = flag(args, "--machine-prop").partition("=")
+            if not re.fullmatch(r"[a-z-]+", k) or not re.fullmatch(r"[a-z0-9-]+", v):
+                sys.exit("dev/emulate start: --machine-prop KEY=VALUE")
+            opts["machine_props"].append((k, v))
         binds = []
         while "--bind" in args:
             src, _, guest = flag(args, "--bind").partition(":")
@@ -844,6 +856,9 @@ def main(argv):
         else:
             need_running(state)
             machine(state).shot(out)
+    elif cmd == "screen-sha256":
+        px = array.array("H", screen565(state))
+        print(hashlib.sha256(px.tobytes()).hexdigest())
     elif cmd == "pixel":
         x, y = (number(v) for v in operands(2, "pixel X Y"))
         if not (0 <= x < W and 0 <= y < H):
