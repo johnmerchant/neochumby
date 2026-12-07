@@ -1,5 +1,5 @@
-# The tag configs/chumby_classic_mainline_defconfig pins, v7.3 (signed by
+# The tag configs/chumby_classic_mainline_defconfig pins, v7.4-rc6 (signed by
 # Linus Torvalds), its commit, and the SHA-256 of Buildroot's archive of it
 # (dist/build --archive)
-# commit c03c1a14507dfaf8b856c2608f9ac216021fc222
-sha256  6e444d8141560b784dbe13fcfe81b9e2aa0b24f7bfdcb34b6bf51f2eaae825af  linux-v7.3-git4.tar.gz
+# commit 292ac9b693fa0ccb541abb54c60a8507507ce364
+sha256  62b5a4c74693a0cbc2d40a73eeace36fe991d0fbc25e393316c28d0e8c2d0128  linux-v7.4-rc6-git4.tar.gz
