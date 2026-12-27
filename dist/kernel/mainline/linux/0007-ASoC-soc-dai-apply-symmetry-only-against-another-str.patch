@@ -1,4 +1,4 @@
-Description: ASoC: soc-pcm: apply symmetry only against another stream
+Description: ASoC: soc-dai: apply symmetry only against another stream
  A link with symmetric rates or sample bits rejects a stream's
  hw_params that differ from its CPU DAI's, but once the stream has had
  hw_params those are its own, and they stay until hw_free: a second
@@ -14,11 +14,11 @@ Upstream-Status: Inappropriate [AI generated code]
 Signed-off-by: John Merchant <john@johnmerchant.dev>
 Claude-Session: https://claude.ai/code/session_01B1fN5Fc77Z6fVVe4rWJxPT
 ---
-diff --git a/sound/soc/soc-pcm.c b/sound/soc/soc-pcm.c
-index 3137c09..eec6cbb 100644
---- a/sound/soc/soc-pcm.c
-+++ b/sound/soc/soc-pcm.c
-@@ -599,6 +599,7 @@ static int soc_pcm_params_symmetry(struct snd_pcm_substream *substream,
+diff --git a/sound/soc/soc-dai.c b/sound/soc/soc-dai.c
+index 9e34f34ea..b290844fe 100644
+--- a/sound/soc/soc-dai.c
++++ b/sound/soc/soc-dai.c
+@@ -1354,6 +1354,7 @@ int snd_soc_dai_symmetric_params(struct snd_pcm_substream *substream,
  	if (symmetry)							\
  		for_each_rtd_cpu_dais(rtd, i, cpu_dai)			\
  			if (!snd_soc_dai_is_dummy(cpu_dai) &&		\
@@ -26,10 +26,10 @@ index 3137c09..eec6cbb 100644
  			    cpu_dai->symmetric_##xxx &&			\
  			    cpu_dai->symmetric_##xxx != d.symmetric_##xxx) \
  				return snd_soc_ret(rtd->dev, -EINVAL,	\
-@@ -606,7 +607,13 @@ static int soc_pcm_params_symmetry(struct snd_pcm_substream *substream,
+@@ -1361,7 +1362,13 @@ int snd_soc_dai_symmetric_params(struct snd_pcm_substream *substream,
  						   #xxx, cpu_dai->name, cpu_dai->symmetric_##xxx, \
  						   d.name, d.symmetric_##xxx);
-
+ 
 -	/* reject unmatched parameters when applying symmetry */
 +	/*
 +	 * Reject unmatched parameters when applying symmetry, against a DAI
@@ -38,6 +38,6 @@ index 3137c09..eec6cbb 100644
 +	 * second hw_params may change (OSS emulation makes one as each
 +	 * setting changes).
 +	 */
- 	__soc_pcm_params_symmetry(rate);
- 	__soc_pcm_params_symmetry(channels);
- 	__soc_pcm_params_symmetry(sample_bits);
+ 	__symmetric_params(rate);
+ 	__symmetric_params(channels);
+ 	__symmetric_params(sample_bits);
