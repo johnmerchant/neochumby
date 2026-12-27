@@ -148,7 +148,7 @@ fn access(list: &[Value]) -> Result<String, String> {
 }
 
 fn manifest(cargo_toml: &str) -> Result<String, String> {
-    let doc: Value = cargo_toml.parse().map_err(|e| format!("not TOML: {e}"))?;
+    let doc: Value = toml::from_str(cargo_toml).map_err(|e| format!("not TOML: {e}"))?;
     let package = doc.get("package").ok_or("no [package]")?;
     let name = package.get("name").and_then(Value::as_str).ok_or("no package name")?;
     if !name.starts_with("neochumby-") {

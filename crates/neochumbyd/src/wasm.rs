@@ -264,7 +264,11 @@ pub fn run(wasm: &[u8], grant: &Grant, stdio: impl FnOnce(&mut WasiCtxBuilder)) 
 /// companion's to follow), with timeouts, and only to public addresses,
 /// checked as names are looked up and again once connected (egress.rs).
 fn agent(roots: RootCerts, rule: egress::Rule) -> ureq::Agent {
-    let tls = TlsConfig::builder().provider(TlsProvider::Rustls).root_certs(roots).build();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(neochumby_proto::pq::https_provider())
+        .root_certs(roots)
+        .build();
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -644,7 +648,7 @@ mod tests {
         let ck = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let root = ureq::tls::Certificate::from_der(ck.cert.der()).to_owned();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = neochumby_proto::pq::https_provider();
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

@@ -108,7 +108,10 @@ zig build-lib "$work/rt/compiler_rt.zig" -target "$ZIGCC_TARGET" -mcpu=arm926ej_
 tarball=${XDG_CACHE_HOME:-$HOME/.cache}/neochumby/musl-$musl_version.tar.gz
 if [ ! -f "$tarball" ] || [ "$(sha256 "$tarball")" != "$musl_sha256" ]; then
   mkdir -p "$(dirname "$tarball")"
-  curl -fsSL -o "$tarball.part" "https://musl.libc.org/releases/musl-$musl_version.tar.gz"
+  # musl's own server, or Buildroot's mirror when it can't be reached: the
+  # SHA-256 below is what is trusted, not where it came from.
+  curl -fsSL --connect-timeout 20 -o "$tarball.part" "https://musl.libc.org/releases/musl-$musl_version.tar.gz" ||
+    curl -fsSL --connect-timeout 20 --retry 3 -o "$tarball.part" "https://sources.buildroot.net/musl/musl-$musl_version.tar.gz"
   got=$(sha256 "$tarball.part")
   [ "$got" = "$musl_sha256" ] || {
     rm -f "$tarball.part"
