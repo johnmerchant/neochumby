@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 neochumby-sys.workspace = true
 neochumby-wamr = { path = "../neochumby-wamr" }
-sha2 = "0.10"
+sha2 = "0.11"
 
 # The screen and the touchscreen: the device library builds only for the
 # Chumby. Elsewhere the runner's host API is tested through its traits.

@@ -15,17 +15,21 @@ all-features = true
 
 [advisories]
 # Vulnerabilities are always errors. Unmaintained crates are errors too,
-# unless listed here with why.
+# unless listed here with why: any crate in the tree ("all"), not only the
+# workspace's direct dependencies (cargo-deny's default since 0.22).
+unmaintained = "all"
 ignore = [
     # genact (apps/genact, a toy) reaches these through its dependencies:
     # instant through genact itself, and zbus's split-out crates through
     # keepawake, which genact uses to keep a desktop awake (never on a
-    # Chumby). Unmaintained, with no known vulnerability. They go when
-    # genact moves on.
+    # Chumby), and chrono and humantime through genact itself. Unmaintained,
+    # with no known vulnerability. They go when genact moves on.
     { id = "RUSTSEC-2024-0384", reason = "instant: unmaintained, through genact" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6, through genact's keepawake" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6, through genact's keepawake" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6, through genact's keepawake" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained, through genact" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, through genact" },
 ]
 
 [licenses]

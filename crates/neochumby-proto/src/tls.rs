@@ -1,5 +1,5 @@
 //! TLS 1.3 (rustls, ring): one suite, TLS_CHACHA20_POLY1305_SHA256 with
-//! X25519, and both sides authenticated by Ed25519 raw public keys (RFC
+//! X25519MLKEM768 (post-quantum: [`crate::pq`]), and both sides authenticated by Ed25519 raw public keys (RFC
 //! 7250). The handshake proves each side holds the private half of the key
 //! it presents; whether that key is one we are paired with is checked
 //! before the connection carries anything else ([`Session::accept`], [`Session::connect`]). Resumption is off: a resumed session would
@@ -14,7 +14,9 @@ use ring::rand::SystemRandom;
 use ring::signature::Ed25519KeyPair;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key};
+use rustls::crypto::{
+    CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key,
+};
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
 };
@@ -22,20 +24,33 @@ use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, ServerConfig, ServerConnection,
-    SignatureScheme, StreamOwned,
+    ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, NamedGroup, ServerConfig,
+    ServerConnection, SignatureScheme, StreamOwned,
 };
 
-use crate::{MAX_MSG, Msg, PublicKey, Stream as Transport, hex, invalid, unhex};
+use crate::{MAX_MSG, Msg, PublicKey, Stream as Transport, hex, invalid, pq, unhex};
 
 /// An Ed25519 SubjectPublicKeyInfo: this prefix, then the 32-byte key.
 const ED25519_SPKI: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
-fn provider() -> Arc<CryptoProvider> {
-    let mut p = rustls::crypto::ring::default_provider();
+fn provider(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
+    let mut p = pq::with_groups(kx_groups);
     p.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256];
-    p.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
     Arc::new(p)
+}
+
+/// The Chumby's: the post-quantum key exchange and no other, so that
+/// nobody in between can talk it down to less.
+fn client_provider() -> Arc<CryptoProvider> {
+    provider(vec![pq::X25519MLKEM768])
+}
+
+/// neochumbyd's: the same, and X25519 alone for a Chumby whose stick still
+/// has a build from before it, which offers nothing else and gets its newer
+/// one over this very connection ([`Session::post_quantum`] tells them
+/// apart).
+fn server_provider() -> Arc<CryptoProvider> {
+    provider(vec![pq::X25519MLKEM768, rustls::crypto::ring::kx_group::X25519])
 }
 
 /// The key in an Ed25519 SubjectPublicKeyInfo, and nothing else.
@@ -74,8 +89,7 @@ impl Identity {
     }
 
     /// `msg`'s Ed25519 signature by this key, which anyone holding
-    /// [`Identity::public`] can check. None in a build whose keys can't
-    /// sign (Noise's).
+    /// [`Identity::public`] can check.
     pub fn sign(&self, msg: &[u8]) -> Option<[u8; 64]> {
         let pair = Ed25519KeyPair::from_pkcs8(&self.pkcs8).ok()?;
         pair.sign(msg).as_ref().try_into().ok()
@@ -83,7 +97,7 @@ impl Identity {
 
     fn from_pkcs8(pkcs8: Vec<u8>) -> io::Result<Identity> {
         let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.clone()));
-        let signer = provider().key_provider.load_private_key(der).map_err(invalid)?;
+        let signer = client_provider().key_provider.load_private_key(der).map_err(invalid)?;
         let spki = signer.public_key().ok_or_else(|| invalid("no public key"))?;
         let public = ed25519_key(spki.as_ref()).map_err(invalid)?;
         let key = Arc::new(CertifiedKey::new(vec![CertificateDer::from(spki.to_vec())], signer));
@@ -98,7 +112,7 @@ struct AnyEd25519Key(WebPkiSupportedAlgorithms);
 
 impl AnyEd25519Key {
     fn new() -> Arc<AnyEd25519Key> {
-        Arc::new(AnyEd25519Key(provider().signature_verification_algorithms))
+        Arc::new(AnyEd25519Key(client_provider().signature_verification_algorithms))
     }
 
     fn verify(
@@ -214,7 +228,7 @@ pub struct Session {
 impl Session {
     /// The Chumby's side, its peer's key not yet checked.
     pub(crate) fn client(tcp: Box<dyn Transport>, me: &Identity) -> io::Result<Session> {
-        let mut config = ClientConfig::builder_with_provider(provider())
+        let mut config = ClientConfig::builder_with_provider(client_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(invalid)?
             .dangerous()
@@ -232,7 +246,7 @@ impl Session {
     /// neochumbyd's side, its peer's key not yet checked; the handshake by
     /// `deadline`, if one is given.
     pub(crate) fn server(tcp: Box<dyn Transport>, me: &Identity, deadline: Option<Instant>) -> io::Result<Session> {
-        let mut config = ServerConfig::builder_with_provider(provider())
+        let mut config = ServerConfig::builder_with_provider(server_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(invalid)?
             .with_client_cert_verifier(AnyEd25519Key::new())
@@ -248,6 +262,16 @@ impl Session {
     /// The other side's public key, proven in the handshake.
     pub fn peer(&self) -> &PublicKey {
         &self.peer
+    }
+
+    /// Whether the key exchange was post-quantum ([`pq`]): always, but for a
+    /// Chumby running a build from before it was.
+    pub fn post_quantum(&self) -> bool {
+        let group = match &self.stream {
+            Stream::Client(s) => s.conn.negotiated_key_exchange_group(),
+            Stream::Server(s) => s.conn.negotiated_key_exchange_group(),
+        };
+        group.is_some_and(|g| g.name() == NamedGroup::X25519MLKEM768)
     }
 
     /// What the session runs over.
@@ -366,4 +390,72 @@ fn handshake<D>(
 fn finish<D>(conn: &rustls::ConnectionCommon<D>) -> io::Result<PublicKey> {
     let spki = conn.peer_certificates().and_then(|c| c.first()).ok_or_else(|| invalid("no peer key"))?;
     ed25519_key(spki.as_ref()).map_err(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    /// A bare handshake offering only `groups`, against neochumbyd's side.
+    fn against_server(groups: Vec<&'static dyn SupportedKxGroup>) -> (io::Result<()>, io::Result<Session>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            Session::server(Box::new(l.accept().unwrap().0), &Identity::generate().unwrap(), None)
+        });
+        let me = Identity::generate().unwrap();
+        let config = ClientConfig::builder_with_provider(provider(groups))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(AnyEd25519Key::new())
+            .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(me.key.clone())));
+        let mut conn = ClientConnection::new(Arc::new(config), ServerName::try_from("neochumbyd").unwrap()).unwrap();
+        let client = handshake(&mut conn, &mut TcpStream::connect(at).unwrap(), None);
+        (client, t.join().unwrap())
+    }
+
+    #[test]
+    fn sessions_are_post_quantum() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            Session::server(Box::new(l.accept().unwrap().0), &Identity::generate().unwrap(), None).unwrap()
+        });
+        let tcp = TcpStream::connect(at).unwrap();
+        let client = Session::client(Box::new(tcp), &Identity::generate().unwrap()).unwrap();
+        assert!(client.post_quantum());
+        assert!(t.join().unwrap().post_quantum());
+    }
+
+    /// A stick made before the post-quantum key exchange still connects, to
+    /// get its newer build, and is known for what it is.
+    #[test]
+    fn an_older_chumby_still_connects() {
+        let (client, server) = against_server(vec![rustls::crypto::ring::kx_group::X25519]);
+        client.unwrap();
+        assert!(!server.unwrap().post_quantum());
+    }
+
+    /// A Chumby offers the hybrid alone, so a server without it, or
+    /// someone in between claiming to be one, gets no connection.
+    #[test]
+    fn a_chumby_takes_nothing_less() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let me = Identity::generate().unwrap();
+            let config = ServerConfig::builder_with_provider(provider(vec![rustls::crypto::ring::kx_group::X25519]))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(AnyEd25519Key::new())
+                .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(me.key.clone())));
+            let mut conn = ServerConnection::new(Arc::new(config)).unwrap();
+            handshake(&mut conn, &mut l.accept().unwrap().0, None)
+        });
+        let tcp = TcpStream::connect(at).unwrap();
+        assert!(Session::client(Box::new(tcp), &Identity::generate().unwrap()).is_err());
+        assert!(t.join().unwrap().is_err());
+    }
 }

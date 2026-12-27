@@ -59,7 +59,7 @@ fn valid_name(s: &str) -> bool {
 /// The app's name, as neochumbyd knows it, if `cargo_toml` declares a
 /// companion for it to open; else what is missing.
 fn app(cargo_toml: &str) -> Result<String, String> {
-    let doc: Value = cargo_toml.parse().map_err(|e| format!("not TOML: {e}"))?;
+    let doc: Value = toml::from_str(cargo_toml).map_err(|e| format!("not TOML: {e}"))?;
     let package = doc.get("package").ok_or("no [package]")?;
     let crate_name = package.get("name").and_then(Value::as_str).ok_or("no package name")?;
     let name = crate_name
