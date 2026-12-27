@@ -6,10 +6,6 @@
 //! is a hybrid: the connection's secret comes from X25519 (ring's) and from
 //! ML-KEM-768 (FIPS 203; the `ml-kem` crate, pure Rust, so it builds for
 //! the Chumby), and stays secret while either of them holds.
-//!
-//! Who each side is rests on Ed25519 signatures still. Those a quantum
-//! computer could forge only once there is one, while the connection is
-//! being made: nothing recorded before then is given away.
 
 use std::sync::Arc;
 

@@ -121,20 +121,21 @@ neochumbyd delivered.
   Until a connection is known to be a registered Chumby's, neochumbyd holds it
   to a 30-second deadline and caps how many it takes (overall, and from one
   address).
-- **The key exchange is post-quantum.** It is X25519MLKEM768: a session
-  recorded today stays secret from a quantum computer built later, and
-  from a flaw in ML-KEM (or in its Rust implementation, `ml-kem`, which has had
-  no independent audit), as long as either X25519 or ML-KEM-768 holds.
-  A Chumby offers nothing else, so nobody in between can talk it down.
-  neochumbyd also takes X25519 alone, only so that a stick made with a build
-  from before this can connect and get its newer one: it says so in its log
-  each time, and what such a session carries could be read by a quantum
-  computer later. Its own HTTPS (the catalog's, and wasm companions') offers
-  the same exchange first, and uses it where the server has it.
-  **Signatures are not post-quantum yet:** the Chumby's and the server's keys,
-  and the attestations of catalog apps, are Ed25519, ECDSA and the like.
-  Forging one takes a quantum computer at the time of the connection, so
-  nothing recorded now is at risk from it.
+- **Both the key exchange and the keys are post-quantum,** each as a
+  hybrid with what it replaces. The key exchange is X25519MLKEM768, so a
+  session recorded today stays secret from a quantum computer built later.
+  Each side's key is a pair of Ed25519 and ML-DSA-65, used as RFC 10073 has
+  it, and both signatures must check. Breaking either takes breaking both of
+  its halves, which matters as the Rust implementations of the new ones
+  (`ml-kem` and `ml-dsa`) have had no independent audit. Neither side offers
+  or takes anything less, so nobody in between can talk them down to it. A
+  key is known by its SHA-256, which is what `neochumbyd add` takes and the
+  stick holds.
+- **What isn't post-quantum is other people's:** neochumbyd's own HTTPS (the
+  catalog's, and wasm companions') offers X25519MLKEM768 first and uses it where the
+  server has it, but the servers' certificates, and the attestations of catalog
+  apps (Sigstore's), are signed with ECDSA and RSA. Forging one takes a
+  quantum computer at the time, so nothing recorded now is at risk from it.
 - **An emulated Chumby's serial line carries the same sessions.** It has
   no network; `neochumbyd serve --listen-unix PATH` takes its line on a
   Unix socket, and each connection on the line is handled as one over TCP:
