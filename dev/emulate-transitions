@@ -61,16 +61,35 @@ screen_is_fb0() {
 set_effect() {
   ex sh -c "sed -i '/^transition_effect=/d' $conf; echo transition_effect=$1 >> $conf" > /dev/null
 }
-# Where a tap opens APP, as dev/emulate-smoke works it out.
-row_of() {
-  listed=0
-  for d in $(ls "$tree/apps"); do
-    m=$tree/apps/$d/manifest
-    grep -q '^title=' "$m" && grep -Eq '^(exec|wasm)=' "$m" || continue
-    [ "$d" = "$1" ] && echo "$listed" && return 0
-    listed=$((listed + 1))
+# Opens clock from the home screen, whose layout dev/emulate-smoke has: more
+# than four apps go three to a page, with MORE in the fourth row.
+row_y() { echo $((44 + $1 * 40 + 18)); }
+index=
+listed=0
+for d in $(ls "$tree/apps"); do
+  m=$tree/apps/$d/manifest
+  grep -q '^title=' "$m" && grep -Eq '^(exec|wasm)=' "$m" || continue
+  [ "$d" = clock ] && index=$listed
+  listed=$((listed + 1))
+done
+[ -n "$index" ] || fail "no clock on the home screen"
+if [ "$listed" -le 4 ]; then
+  page=0 row=$index
+else
+  page=$((index / 3)) row=$((index % 3))
+fi
+to_clock() {
+  p=0
+  while [ "$p" -lt "$page" ]; do
+    emu tap 160 "$(row_y 3)"
+    sleep 0.5
+    p=$((p + 1))
   done
-  fail "no $1 on the home screen"
+  if [ $# -gt 0 ]; then
+    "$@" &
+    shots=$!
+  fi
+  emu tap 160 "$(row_y "$row")"
 }
 # Screenshots while something plays: SHOTS of them to OUT/PREFIX-N.png.
 burst() {
@@ -121,15 +140,11 @@ window_off "after the boot"
 screen_is_fb0 "after the boot"
 emu exec sh -c 'grep -E "MemTotal|MemAvailable|^CmaFree" /proc/meminfo; ls -l /dev/fb1' > "$out/memory-idle.txt"
 
-clock_row=$(row_of clock)
-clock_y=$((44 + clock_row * 40 + 18))
 played=0
 for effect in crossfade slide iris blinds tiles dissolve pixelate melt glitch crt; do
   step "$effect, over a text-mode app"
   set_effect "$effect"
-  burst "$effect-to-clock" 8 &
-  shots=$!
-  emu tap 160 "$clock_y"
+  to_clock burst "$effect-to-clock" 8
   played=$((played + 1))
   wait_count 'neochumby: transition home -> clock: ' "$played" "$effect didn't play into clock"
   wait "$shots"
@@ -149,31 +164,23 @@ done
 emu log | grep -E 'neochumby-transitions: |neochumby: transition ' > "$out/effects.txt" || true
 cat "$out/effects.txt"
 
-step "the memory, as a transition plays"
-set_effect crt
-(sleep 0.3; emu exec sh -c 'grep -E "MemAvailable" /proc/meminfo; ps | grep neochumby-tr' > "$out/memory-playing.txt" 2>&1) &
-watch=$!
-emu tap 160 "$clock_y"
-played=$((played + 1))
-wait_count 'neochumby: transition home -> clock: ' "$played" "crt didn't play"
-wait "$watch" || true
-emu tap 160 120
-wait_count 'neochumby: transition clock -> home: ' "$played" "crt didn't play back"
-emu wait screen $((10 * slow)) || true
-
 step "the program's jail: a user of its own, and no network"
-# Written in the guest as it runs, so nothing here has to be quick.
-emu exec sh -c '(until p=$(pidof neochumby-transitions); do usleep 20000; done; (echo uid=$(sed -n "s/^Uid:.\([0-9]*\).*/\1/p" /proc/$p/status); echo ours=$(readlink /proc/self/ns/net); echo its=$(readlink /proc/$p/ns/net); echo links=$(sed -n "s/^ *\([^ :]*\):.*/\1/p" /proc/$p/net/dev | tr "\n" ,)) > /tmp/transition-jail) >/dev/null 2>&1 &' > /dev/null
-emu tap 160 "$clock_y"
+set_effect crt
+# Written in the guest as it runs, so nothing here has to be quick. One short
+# line: the console loses the end of a long one.
+jail=/tmp/transition-jail
+emu exec sh -c "(until p=\$(pidof neochumby-transitions); do usleep 20000; done; cd /proc/\$p; cat status net/dev > $jail; ls -l /proc/1/ns/net ns/net >> $jail) >/dev/null 2>&1 &" > /dev/null
+to_clock
 played=$((played + 1))
 wait_count 'neochumby: transition home -> clock: ' "$played" "crt didn't play for the jail's look"
 played_out $((played * 2 - 1))
-ex cat /tmp/transition-jail > "$out/jail.txt"
+ex grep -E '^Uid|net:|^ *[a-z0-9]+: *[0-9]' "$jail" > "$out/jail.txt"
 cat "$out/jail.txt"
-value() { sed -n "s/^$1=\([^[:space:]]*\).*/\1/p" "$out/jail.txt" | head -n 1; }
-[ -n "$(value uid)" ] && [ "$(value uid)" != 0 ] || fail "the program ran as root"
-[ -n "$(value its)" ] && [ "$(value its)" != "$(value ours)" ] || fail "the program is on the Chumby's network"
-[ "$(value links)" = lo, ] || fail "the program's network has more than a loopback: $(value links)"
+uid=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$out/jail.txt")
+[ -n "$uid" ] && [ "$uid" != 0 ] || fail "the program ran as root, or wasn't seen"
+[ "$(grep -o 'net:\[[0-9]*\]' "$out/jail.txt" | sort -u | wc -l)" -eq 2 ] || fail "the program is on the Chumby's network"
+links=$(sed -n 's/^ *\([a-z0-9]*\): *[0-9].*/\1/p' "$out/jail.txt" | tr '\n' ' ')
+[ "$links" = "lo " ] || fail "the program's network isn't only a loopback: $links"
 emu tap 160 120
 wait_count 'neochumby: transition clock -> home: ' "$played" "crt didn't play back"
 played_out $((played * 2))
@@ -185,7 +192,7 @@ ended=$(count 'neochumby: the overlay after that')
 finished=$(count 'neochumby-transitions: melt')
 # SIGABRT: a SIGSEGV sent from outside only resets Rust's handler, and it runs on.
 emu exec sh -c '(until p=$(pidof neochumby-transitions); do usleep 20000; done; usleep 100000; kill -ABRT $p) >/dev/null 2>&1 &' > /dev/null
-emu tap 160 "$clock_y"
+to_clock
 wait_count 'neochumby: the overlay after that' $((ended + 1)) "the crash wasn't ended"
 [ "$(count 'neochumby-transitions: melt')" = "$finished" ] || fail "the program wasn't crashed: it finished"
 sleep 1
@@ -193,7 +200,8 @@ emu wait screen $((10 * slow)) || true
 emu shot "$out/crash-after.png"
 window_off "after the program crashed"
 emu tap 160 120
-wait_count 'neochumby: opening home' 1 "home"
+wait_count 'neochumby: the overlay after that' $((ended + 2)) "it didn't go back to home"
+sleep 1
 emu wait screen $((20 * slow)) || true
 
 step "the kernel: a window it can't have, and one left on"
@@ -243,7 +251,7 @@ step "the session is killed part way"
 set_effect crt
 # A session that's killed isn't started again here: the screen is what's left.
 emu exec sh -c '(until pidof neochumby-transitions; do usleep 20000; done; usleep 200000; kill -KILL $(pidof neochumby)) >/dev/null 2>&1 &' > /dev/null
-emu tap 160 "$clock_y"
+to_clock
 # What the hook says when the session is gone; then the console is quiet.
 i=0
 until emu log | grep -q 'neochumby exited: 137'; do
