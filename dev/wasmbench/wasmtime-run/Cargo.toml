@@ -19,7 +19,7 @@ undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
 
 [features]
-compile = ["wasmtime/cranelift"]
+compile = ["wasmtime/cranelift", "wasmtime/pulley"]
 
 [dependencies]
 wasmtime = { version = "=52.0.1", default-features = false, features = ["runtime", "std"] }

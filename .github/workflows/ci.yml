@@ -21,9 +21,11 @@
 # A dated release (vYYYY.MM.N, on a commit on main) builds nothing: the
 # release job copies that commit's attested images and sources from
 # `dist-prebuilt` to it, waiting a while for main's run if they're not
-# there yet. It runs on `gh release create vYYYY.MM.N --generate-notes`
-# (CONTRIBUTING.md, "Releases"), or by hand with `release`, which creates
-# the release itself; then every other job is skipped.
+# there yet. It runs on `gh release create vYYYY.MM.N --verify-tag
+# --generate-notes` (CONTRIBUTING.md, "Releases"), or by hand with
+# `release`, which creates the release itself; then every other job is
+# skipped. Either way its signed tag is pushed first, and everything on the
+# release is attested.
 #
 # Weekly (schedule), or by hand with `mainline`, the mainline track alone:
 # built at the head of the branch, its boot scenario run,
@@ -1210,9 +1212,9 @@ jobs:
           done < "$RUNNER_TEMP/prune"
 
   # A dated release, vYYYY.MM.N (N counting the month's releases from 0),
-  # of a commit on main: `gh release create vYYYY.MM.N --generate-notes`
-  # (which tags main's head), or a manual run on main with `release`, which
-  # creates it the same way. Nothing is built: the commit's images and their
+  # of a commit on main, with its signed tag already pushed: `gh release
+  # create vYYYY.MM.N --verify-tag --generate-notes`, or a manual run on main
+  # with `release`, which creates it the same way. Nothing is built: the commit's images and their
   # sources are copied, the same bytes with the same attestations, from
   # dist-prebuilt, waiting (up to three hours) for main's run on the commit
   # if they aren't there yet. QEMU is qemu-chumby's own release: linked.
@@ -1392,7 +1394,7 @@ jobs:
           QEMU: ${{ steps.version.outputs.qemu }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$COMMIT" --title "$TAG" --generate-notes
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
           fi
           cd "$RUNNER_TEMP/assets"
           for f in *-source.tar; do gh release upload "$TAG" "$f" --clobber; done
@@ -1420,7 +1422,7 @@ jobs:
             echo
             also=
             [ "$APT_SOURCE" != on ] || also=", also on [our apt source](https://github.com/$GH_REPO#pairing-a-stick-neochumbyd)"
-            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`."
+            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`. The run that made this release signed the packages and that archive: check one with \`gh attestation verify FILE --repo $GH_REPO\`."
             echo
             echo '## Emulator'
             echo
