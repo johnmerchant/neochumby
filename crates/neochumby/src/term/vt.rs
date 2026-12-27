@@ -102,14 +102,14 @@ fn prepare(tty: &mut File, opts: &Options) -> io::Result<()> {
     // A reset first: whatever the last program left (its colours, its
     // scrolling region) goes. Then the palette, before anything is drawn
     // in it: fbcon on a true-colour screen doesn't redraw for a new one.
-    tty.write_all(b"\x1bc")?;
-    tty.write_all(&palette(&opts.scheme))?;
+    write_all(tty, b"\x1bc")?;
+    write_all(tty, &palette(&opts.scheme))?;
     // On the foreground console, tty1 (loadfont finds it as /dev/tty0).
     if let Err(e) = busybox(&["loadfont"], opts.font.data()) {
         eprintln!("neochumby: terminal: {e}; keeping the console's font");
     }
     // The cursor too, as ncinit hides it during a boot.
-    tty.write_all(b"\x1b[0m\x1b[?25h\x1b[H\x1b[2J")
+    write_all(tty, b"\x1b[0m\x1b[?25h\x1b[H\x1b[2J")
 }
 
 /// What of the program's output the relay must act on.
