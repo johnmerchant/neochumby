@@ -1057,7 +1057,7 @@ order:
 2. `neochumby-sync`
 3. `neochumby`
 
-The rest stay `publish = false`. `neochumby-ncurses` 0.0.1 is on
+The rest stay `publish = false`. `neochumby-ncurses` 0.0.2 is on
 crates.io, but it isn't published any more.
 
 - **A crate is released by hand, with a tag.** Raise its `version` in its
