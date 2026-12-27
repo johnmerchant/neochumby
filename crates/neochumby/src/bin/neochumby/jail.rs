@@ -57,6 +57,9 @@
 //! anew in its jail, its own; the host's /dev is left as it is. It may have
 //! PROCESSES processes, FILES descriptors and no core dumps.
 //!
+//! An app's transition (transition.rs) gets none of its `access`, an empty
+//! network namespace, and a uid no app has.
+//!
 //! `access = ["root"]` (home) and the session's own services
 //! (neochumby-sync) run as before: root, unjailed.
 //!
@@ -72,7 +75,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use neochumby::apps::App;
+use neochumby::apps::{Access, App};
 use neochumby::input;
 use neochumby_sys::jail::{Jail, Limit, Process, User};
 
@@ -82,6 +85,10 @@ const MOUNT_POINT: &str = "/tmp/neochumby-jail";
 const FIRST_UID: u32 = 20000;
 /// The group that may hand the speaker over.
 const SPEAKER_GID: u32 = 19999;
+/// What a transition runs as, and no app: one at a time plays. Not its app's
+/// uid, as the app's service has that, and may have the network: with the
+/// same uid, it could read the transition's memory, and so the screens in it.
+const TRANSITION_UID: u32 = 19998;
 /// The variable that turns jails off, for test harnesses.
 pub const OFF_ENV: &str = "NEOCHUMBY_JAIL";
 
@@ -133,11 +140,15 @@ fn libraries(root: &Path) -> io::Result<Vec<(std::path::PathBuf, String)>> {
     Ok(found)
 }
 
-/// What an app is started as: its exec, in front, or its service.
+/// What an app is started as: its exec, in front, its service, or its
+/// transition (transition.rs). That is handed pictures of other apps'
+/// screens, so it gets none of its app's `access`, and no network at all:
+/// only its directory, /tmp, its stdin and its stdout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     Front,
     Service,
+    Transition,
 }
 
 /// The apps' names, in the tree's order, which gives their uids.
@@ -303,6 +314,8 @@ pub struct Given<'a> {
     pub storage: Option<&'a Path>,
     /// Its terminal, as its stdin and stdout (terminal.rs).
     pub terminal: Option<RawFd>,
+    /// In place of a terminal, its stdin and stdout (transition.rs).
+    pub stdio: Option<(RawFd, RawFd)>,
 }
 
 /// Starts `exe` of `app` jailed, as `role`, with the tree at `root`, only
@@ -328,8 +341,8 @@ pub fn start(
     let dynamic = neochumby_sys::elf::check(exe, loader)?.is_some();
     neochumby_sys::elf::check_app_dir(&app.dir, loader)?;
     let libraries = if dynamic { libraries(root)? } else { Vec::new() };
-    let uid = number(app)?;
-    let a = app.access;
+    let uid = if role == Role::Transition { TRANSITION_UID } else { number(app)? };
+    let a = if role == Role::Transition { Access::default() } else { app.access };
     let front = role == Role::Front;
     let path = |p: &Path| {
         p.to_str().map(str::to_string).ok_or_else(|| io::Error::other(format!("{}: not UTF-8", p.display())))
@@ -417,6 +430,11 @@ pub fn start(
     j.limit(Limit::Processes(PROCESSES)).limit(Limit::Files(FILES)).limit(Limit::Core(0));
     if let Some(t) = given.terminal {
         j.stdio(t, t);
+    } else if let Some((stdin, stdout)) = given.stdio {
+        j.stdio(stdin, stdout);
+    }
+    if role == Role::Transition {
+        j.offline();
     }
 
     env.push(("NEOCHUMBY_ROOT".into(), path(root)?));

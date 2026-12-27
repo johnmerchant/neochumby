@@ -12,6 +12,7 @@
 //! - **A uid and gid that aren't root**, set last, so the program can't
 //!   chroot out, mount, or make device nodes.
 //! - **rlimits**, set before the uid, so it can't raise them again.
+//! - **An empty network namespace**, if asked for ([`Jail::offline`]).
 //!
 //! The child is made by a raw clone(2), not libc's fork(), and between it
 //! and execve(2) it makes only system calls, with everything they read
@@ -185,6 +186,8 @@ pub struct Jail {
     limits: Vec<Limit>,
     /// The program's stdin and stdout, in place of this process's.
     stdio: Option<(RawFd, RawFd)>,
+    /// Whether it gets a network namespace of its own.
+    offline: bool,
 }
 
 fn cstring(b: &[u8]) -> io::Result<CString> {
@@ -279,7 +282,7 @@ impl Jail {
     /// every jail may share: each mounts its own tmpfs there.
     pub fn new(mount_point: &Path, size_kib: u32) -> io::Result<Jail> {
         let root = mount_point.as_os_str().as_bytes().to_vec();
-        let mut j = Jail { root: root.clone(), steps: Vec::new(), limits: Vec::new(), stdio: None };
+        let mut j = Jail { root: root.clone(), steps: Vec::new(), limits: Vec::new(), stdio: None, offline: false };
         j.steps.push(Step::Mount {
             what: "the jail's root",
             source: cstring(b"none")?,
@@ -461,6 +464,14 @@ impl Jail {
         self
     }
 
+    /// Puts the program in a network namespace of its own (CLONE_NEWNET),
+    /// with nothing in it but a loopback that's down: it can reach no
+    /// network. A kernel without them (CONFIG_NET_NS) fails [`Jail::spawn`].
+    pub fn offline(&mut self) -> &mut Jail {
+        self.offline = true;
+        self
+    }
+
     /// Starts `exe` (the jail's path to it) in the jail, as `user`, in
     /// `dir` (the jail's), with `args` after it and only `env`. It leads a
     /// process group of its own. Of this process's descriptors it gets
@@ -476,7 +487,7 @@ impl Jail {
         keep: &[RawFd],
     ) -> io::Result<Process> {
         let plan = Plan::new(Some(self), exe, args, env, dir, Some(user), keep)?;
-        plan.run(libc::CLONE_NEWNS)
+        plan.run(libc::CLONE_NEWNS | if self.offline { libc::CLONE_NEWNET } else { 0 })
     }
 }
 
@@ -844,6 +855,28 @@ mod tests {
         let mut p = j.spawn("/bin/sh", &[OsStr::new("-c"), OsStr::new(script)], &[], "/", &user, &[]).unwrap();
         assert!(p.wait().unwrap().success());
         assert_eq!(std::fs::read_dir(&mp).unwrap().count(), 0, "the jail's mounts were its own");
+        std::fs::remove_dir(&mp).unwrap();
+    }
+
+    /// Offline, there's a loopback and nothing else. As root on Linux: run
+    /// by hand, as above.
+    #[test]
+    #[ignore]
+    fn offline_has_only_a_loopback() {
+        let mp = std::env::temp_dir().join(format!("neochumby-offline-test-{}", std::process::id()));
+        std::fs::create_dir_all(&mp).unwrap();
+        let mut j = Jail::new(&mp, 256).unwrap();
+        for d in ["/bin", "/lib", "/lib64", "/usr"] {
+            if Path::new(d).is_dir() {
+                j.bind(Path::new(d), d).unwrap();
+            }
+        }
+        j.kernel_fs("proc", "/proc").unwrap();
+        j.offline();
+        let user = User { uid: 20000, gid: 20000, groups: vec![] };
+        let script = "test \"$(sed -n 's/^ *\\([^ :]*\\):.*/\\1/p' /proc/net/dev)\" = lo";
+        let mut p = j.spawn("/bin/sh", &[OsStr::new("-c"), OsStr::new(script)], &[], "/", &user, &[]).unwrap();
+        assert!(p.wait().unwrap().success());
         std::fs::remove_dir(&mp).unwrap();
     }
 
