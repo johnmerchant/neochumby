@@ -1,0 +1,28 @@
+[package]
+name = "neochumby-airplay-wasm"
+description = "AirPlay's now-playing screen built as WebAssembly: a frontend for AirPlay that neochumby's wasm runner runs"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# AirPlay's own screen (neochumby_airplay::screen) over the wasm runner's
+# connection to its service. An example, and what dev/emulate-airplay tests
+# wasm frontends with: not in the default tree, nor in a release's.
+[dependencies]
+neochumby-airplay = { path = ".." }
+neochumby-airplay-proto.workspace = true
+neochumby-guest = { path = "../../../crates/neochumby-guest" }
+
+[package.metadata.neochumby]
+title = "AIRPLAY WASM"
+wasm = "neochumby-airplay-wasm"
+color = "8c64dc"
+# In text mode, 53 by 20 characters, as AirPlay's own.
+font = "spleen-6x12"
+# Opened in AIRPLAY's place once the owner sets
+# frontend_airplay=airplay-wasm.
+frontend = "airplay"
+
+[lints]
+workspace = true

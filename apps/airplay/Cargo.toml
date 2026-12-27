@@ -44,8 +44,9 @@ neochumby.workspace = true
 
 # Only the companion, on neochumbyd's host, decodes cover art (tools/tree
 # builds it for the Chumby too, with the app's other binaries, where it
-# never runs and goes without).
-[target.'cfg(not(target_arch = "arm"))'.dependencies]
+# never runs and goes without; nor does the screen built as WebAssembly,
+# apps/airplay/wasm, need it).
+[target.'cfg(not(any(target_arch = "arm", target_family = "wasm")))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [package.metadata.neochumby]
