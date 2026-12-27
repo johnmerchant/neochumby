@@ -57,8 +57,8 @@
 //! anew in its jail, its own; the host's /dev is left as it is. It may have
 //! PROCESSES processes, FILES descriptors and no core dumps.
 //!
-//! An app's transition (transition.rs) gets none of its `access`, and an
-//! empty network namespace.
+//! An app's transition (transition.rs) gets none of its `access`, an empty
+//! network namespace, and a uid no app has.
 //!
 //! `access = ["root"]` (home) and the session's own services
 //! (neochumby-sync) run as before: root, unjailed.
@@ -85,6 +85,10 @@ const MOUNT_POINT: &str = "/tmp/neochumby-jail";
 const FIRST_UID: u32 = 20000;
 /// The group that may hand the speaker over.
 const SPEAKER_GID: u32 = 19999;
+/// What a transition runs as, and no app: one at a time plays. Not its app's
+/// uid, as the app's service has that, and may have the network: with the
+/// same uid, it could read the transition's memory, and so the screens in it.
+const TRANSITION_UID: u32 = 19998;
 /// The variable that turns jails off, for test harnesses.
 pub const OFF_ENV: &str = "NEOCHUMBY_JAIL";
 
@@ -337,7 +341,7 @@ pub fn start(
     let dynamic = neochumby_sys::elf::check(exe, loader)?.is_some();
     neochumby_sys::elf::check_app_dir(&app.dir, loader)?;
     let libraries = if dynamic { libraries(root)? } else { Vec::new() };
-    let uid = number(app)?;
+    let uid = if role == Role::Transition { TRANSITION_UID } else { number(app)? };
     let a = if role == Role::Transition { Access::default() } else { app.access };
     let front = role == Role::Front;
     let path = |p: &Path| {

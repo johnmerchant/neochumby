@@ -177,7 +177,7 @@ played_out $((played * 2 - 1))
 ex grep -E '^Uid|net:|^ *[a-z0-9]+: *[0-9]' "$jail" > "$out/jail.txt"
 cat "$out/jail.txt"
 uid=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$out/jail.txt")
-[ -n "$uid" ] && [ "$uid" != 0 ] || fail "the program ran as root, or wasn't seen"
+[ "$uid" = 19998 ] || fail "the program wasn't seen as a transition's own uid (jail.rs), but as '$uid'"
 [ "$(grep -o 'net:\[[0-9]*\]' "$out/jail.txt" | sort -u | wc -l)" -eq 2 ] || fail "the program is on the Chumby's network"
 links=$(sed -n 's/^ *\([a-z0-9]*\): *[0-9].*/\1/p' "$out/jail.txt" | tr '\n' ' ')
 [ "$links" = "lo " ] || fail "the program's network isn't only a loopback: $links"
