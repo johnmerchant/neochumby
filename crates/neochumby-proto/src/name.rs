@@ -153,15 +153,15 @@ macro_rules! hash {
     };
 }
 
-hash!(
+hash! {
     /// What names an [`Identity`](crate::Identity)'s public key: the
     /// SHA-256 of its SubjectPublicKeyInfo.
     PublicKey, "a public key"
-);
-hash!(
+}
+hash! {
     /// A file's or a manifest's SHA-256.
     Sha256, "a SHA-256"
-);
+}
 
 impl Sha256 {
     /// The digest of `data`.
