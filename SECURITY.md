@@ -146,7 +146,7 @@ neochumbyd delivered.
   source archive on a dated release carries a GitHub attestation (Sigstore's)
   of the workflow and commit that made it, and the release job stops at one
   that doesn't check. So do the prebuilt images, the SDK crates from
-  neochumby-sys 0.0.12 on, and qemu-chumby's builds from 27 December 2026.
+  neochumby-sys 0.0.13 on, and qemu-chumby's builds from 27 December 2026.
   `gh attestation verify FILE --repo johnmerchant/neochumby` checks one. The
   release's tag is signed too. v2026.12.0 came before this: only its images
   are attested.

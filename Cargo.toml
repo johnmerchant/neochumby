@@ -59,7 +59,7 @@ neochumby-ncurses = { path = "crates/neochumby-ncurses", version = "0.0.1" }
 neochumby-softfloat = { path = "crates/neochumby-softfloat", version = "0.0.1" }
 neochumby-proto = { path = "crates/neochumby-proto", version = "0.0.4" }
 neochumby-sync = { path = "crates/neochumby-sync", version = "0.0.9" }
-neochumby-sys = { path = "crates/neochumby-sys", version = "0.0.12" }
+neochumby-sys = { path = "crates/neochumby-sys", version = "0.0.13" }
 # AirPlay's messages: for its halves, and for frontends in other
 # repositories (not published yet).
 neochumby-airplay-proto = { path = "apps/airplay/proto" }
