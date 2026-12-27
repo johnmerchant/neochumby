@@ -1,0 +1,242 @@
+#!/bin/sh
+# dev/emulate's transitions scenario: a tree's session with transitions chosen,
+# checking on the dist profile that
+#   - the window is off after the boot, including over a machine that hands
+#     over with it on (NEOCHUMBY_EMU_HANDOFF=1, a QEMU with handoff=on);
+#   - every effect plays between text-mode apps, and the live app shows after
+#     it: the window off, and the screen as fb0 holds it;
+#   - the window ends off when the transition program crashes, when the session
+#     is killed part way, when its holder just stops writing, and when the
+#     screen changes depth under it; and the kernel refuses a window it can't
+#     have.
+# Screenshots, taken during and after, and each effect's numbers (the session's
+# log lines) go in OUT. They're the emulator's speed, not a Chumby's.
+#
+#   dev/emulate-transitions TREE OUT    (TREE from tools/tree, with transitions
+#                                       and clock)
+set -eu
+tree=${1:?usage: dev/emulate-transitions TREE OUT}
+out=${2:?usage: dev/emulate-transitions TREE OUT}
+dev=$(cd "$(dirname "$0")" && pwd)
+[ -d "$tree/apps/transitions" ] && [ -d "$tree/apps/clock" ] || {
+  echo "dev/emulate-transitions: skipped: the tree needs transitions and clock"
+  exit 77
+}
+mkdir -p "$out"
+state=$(mktemp -d "${TMPDIR:-/tmp}/neochumby-transitions.XXXXXX")
+trap 'emu log > "$out/log.txt" 2>/dev/null || true; emu stop >/dev/null 2>&1 || true; rm -rf "$state"' EXIT
+emu() { "$dev/emulate" --state "$state" "$@"; }
+slow=$(emu scale)
+step() { echo "== $*"; }
+fail() {
+  echo "FAIL: $*"
+  echo "-- the console:"
+  emu log || true
+  exit 1
+}
+count() { emu log | grep -c "$1" || true; }
+conf=/mnt/usb/neochumby/state/neochumby.conf
+window=/proc/driver/imxfb/window
+
+# The console's prompt can be lost among the session's log: another go.
+ex() { emu exec "$@" || emu exec "$@"; }
+window_off() {
+  s=$(ex cat "$window") || fail "no $window"
+  echo "$s" | grep -q '^on=0 ' || fail "the window isn't off ($1): $s"
+}
+# The picture on the screen is fb0's and nothing else: the window isn't showing.
+# Home's top row can change as this looks; a few tries.
+screen_is_fb0() {
+  i=0
+  while :; do
+    want=$(ex sha256sum /dev/fb0 | sed -n 's/^\([0-9a-f]\{64\}\).*/\1/p' | head -n 1)
+    got=$(emu screen-sha256)
+    [ "$want" != "$got" ] || return 0
+    i=$((i + 1))
+    [ "$i" -lt 5 ] || fail "the screen isn't fb0 ($1): $got, $want"
+    sleep 1
+  done
+}
+set_effect() {
+  ex sh -c "sed -i '/^transition_effect=/d' $conf; echo transition_effect=$1 >> $conf" > /dev/null
+}
+# Where a tap opens APP, as dev/emulate-smoke works it out.
+row_of() {
+  listed=0
+  for d in $(ls "$tree/apps"); do
+    m=$tree/apps/$d/manifest
+    grep -q '^title=' "$m" && grep -Eq '^(exec|wasm)=' "$m" || continue
+    [ "$d" = "$1" ] && echo "$listed" && return 0
+    listed=$((listed + 1))
+  done
+  fail "no $1 on the home screen"
+}
+# Screenshots while something plays: SHOTS of them to OUT/PREFIX-N.png.
+burst() {
+  n=0
+  while [ "$n" -lt "$2" ]; do
+    emu shot "$out/$1-$n.png" 2> /dev/null || true
+    n=$((n + 1))
+    sleep 0.05
+  done
+}
+# Until the session has done with the Nth transition, and the console is quiet:
+# a line typed as it logs can lose characters.
+played_out() {
+  wait_count 'neochumby: the overlay after that' "$1" "transition $1 didn't end"
+  sleep 1
+}
+wait_count() {
+  i=0
+  until [ "$(count "$1")" -ge "$2" ]; do
+    i=$((i + 1))
+    [ "$i" -lt $((300 * slow)) ] || fail "$3"
+    sleep 0.1
+  done
+}
+
+psp=$state/settings
+mkdir -p "$psp"
+echo transition=transitions > "$psp/neochumby.conf"
+props=
+[ -z "${NEOCHUMBY_EMU_HANDOFF:-}" ] || props="--machine-prop handoff=on"
+
+step "boot${props:+, handed over with the window on}"
+# shellcheck disable=SC2086
+if emu start --psp "$psp" $props "$tree"; then :; else
+  code=$?
+  [ "$code" = 77 ] && exit 77
+  fail "dev/emulate start failed ($code)"
+fi
+emu wait log 'neochumby: opening home' $((100 * slow)) || fail "the session didn't open home"
+emu wait log 'neochumby: transitions by transitions' $((10 * slow)) || fail "no transitions: $(emu log | grep 'transition' || true)"
+emu wait screen $((30 * slow)) || fail "home didn't draw"
+# The kernel's line about the random pool, landing on a line being typed at
+# the console, loses part of it, and a lost quote leaves the shell waiting.
+emu wait log 'crng init done' $((30 * slow)) || true
+sleep 1
+emu shot "$out/0-boot.png"
+window_off "after the boot"
+screen_is_fb0 "after the boot"
+emu exec sh -c 'grep -E "MemTotal|MemAvailable|^CmaFree" /proc/meminfo; ls -l /dev/fb1' > "$out/memory-idle.txt"
+
+clock_row=$(row_of clock)
+clock_y=$((44 + clock_row * 40 + 18))
+played=0
+for effect in crossfade slide iris blinds tiles dissolve pixelate melt glitch crt; do
+  step "$effect, over a text-mode app"
+  set_effect "$effect"
+  burst "$effect-to-clock" 8 &
+  shots=$!
+  emu tap 160 "$clock_y"
+  played=$((played + 1))
+  wait_count 'neochumby: transition home -> clock: ' "$played" "$effect didn't play into clock"
+  wait "$shots"
+  played_out $((played * 2 - 1))
+  emu wait screen $((10 * slow)) || true
+  emu shot "$out/$effect-clock-after.png"
+  window_off "after $effect"
+  # Back: a tap quits clock. Home's text is steady enough to compare.
+  emu tap 160 120
+  wait_count 'neochumby: transition clock -> home: ' "$played" "$effect didn't play back to home"
+  played_out $((played * 2))
+  emu wait screen $((10 * slow)) || true
+  emu shot "$out/$effect-home-after.png"
+  window_off "after $effect, back"
+  screen_is_fb0 "after $effect, back"
+done
+emu log | grep -E 'neochumby-transitions: |neochumby: transition ' > "$out/effects.txt" || true
+cat "$out/effects.txt"
+
+step "the memory, as a transition plays"
+set_effect crt
+(sleep 0.3; emu exec sh -c 'grep -E "MemAvailable" /proc/meminfo; ps | grep neochumby-tr' > "$out/memory-playing.txt" 2>&1) &
+watch=$!
+emu tap 160 "$clock_y"
+played=$((played + 1))
+wait_count 'neochumby: transition home -> clock: ' "$played" "crt didn't play"
+wait "$watch" || true
+emu tap 160 120
+wait_count 'neochumby: transition clock -> home: ' "$played" "crt didn't play back"
+emu wait screen $((10 * slow)) || true
+
+step "the program crashes part way"
+set_effect melt
+ended=$(count 'neochumby: the overlay after that')
+finished=$(count 'neochumby-transitions: melt')
+# SIGABRT: a SIGSEGV sent from outside only resets Rust's handler, and it runs on.
+emu exec sh -c '(until p=$(pidof neochumby-transitions); do usleep 20000; done; usleep 100000; kill -ABRT $p) >/dev/null 2>&1 &' > /dev/null
+emu tap 160 "$clock_y"
+wait_count 'neochumby: the overlay after that' $((ended + 1)) "the crash wasn't ended"
+[ "$(count 'neochumby-transitions: melt')" = "$finished" ] || fail "the program wasn't crashed: it finished"
+sleep 1
+emu wait screen $((10 * slow)) || true
+emu shot "$out/crash-after.png"
+window_off "after the program crashed"
+emu tap 160 120
+wait_count 'neochumby: opening home' 1 "home"
+emu wait screen $((20 * slow)) || true
+
+step "the kernel: a window it can't have, and one left on"
+for bad in w=300 'x=16 w=320' 'y=1 h=240' 'w=0' 'alpha=256' 'start=1 w=304' 'nonsense=1'; do
+  if emu exec sh -c "exec 3>$window; echo on=1 $bad >&3" > /dev/null 2>&1; then
+    fail "the kernel took on=1 $bad"
+  fi
+done
+window_off "after what it refused"
+# Holds the file open and stops writing, as a hung session does: the picture
+# is left on for the 8 s, not for good. It's whatever the overlay last held.
+emu exec sh -c "(exec 3>$window; echo on=1 alpha=255 >&3; sleep 30) >/dev/null 2>&1 &" > /dev/null
+sleep 2
+s=$(emu exec cat "$window")
+echo "$s" | grep -q '^on=1 ' || fail "the window didn't come on by hand: $s"
+emu shot "$out/held-on.png"
+i=0
+until emu exec cat "$window" | grep -q '^on=0 '; do
+  i=$((i + 1))
+  [ "$i" -lt 12 ] || fail "the window outlived its lease"
+  sleep 1
+done
+emu shot "$out/lease-ended.png"
+ex sh -c 'dmesg | grep -c "window left o[n]"' | grep -q '^[1-9]' || fail "no word of the lease ending"
+screen_is_fb0 "after the lease"
+
+step "the screen changes depth under it"
+bpp=/sys/class/graphics/fb0/bits_per_pixel
+emu exec sh -c "(exec 3>$window; echo on=1 alpha=255 >&3; sleep 6) >/dev/null 2>&1 &" > /dev/null
+sleep 1
+emu exec sh -c "echo 8 > $bpp" > /dev/null || true
+if ex cat "$bpp" | grep -q '^8'; then
+  s=$(ex cat "$window")
+  if emu exec sh -c "exec 3>$window; echo on=1 >&3" > /dev/null 2>&1; then
+    emu exec sh -c "echo 16 > $bpp"
+    fail "the kernel put the window over 8 bits"
+  fi
+  emu exec sh -c "echo 16 > $bpp"
+  echo "$s" | grep -q '^on=0 ' || fail "the window stayed on over 8 bits: $s"
+else
+  echo "skipped: the screen's mode fixes its depth at 16 here, so it can't change"
+fi
+sleep 6
+window_off "after the depth changed"
+
+step "the session is killed part way"
+set_effect crt
+# A session that's killed isn't started again here: the screen is what's left.
+emu exec sh -c '(until pidof neochumby-transitions; do usleep 20000; done; usleep 200000; kill -KILL $(pidof neochumby)) >/dev/null 2>&1 &' > /dev/null
+emu tap 160 "$clock_y"
+# What the hook says when the session is gone; then the console is quiet.
+i=0
+until emu log | grep -q 'neochumby exited: 137'; do
+  i=$((i + 1))
+  [ "$i" -lt $((30 * slow)) ] || fail "the session wasn't killed"
+  sleep 0.5
+done
+sleep 3
+emu shot "$out/session-killed.png"
+window_off "after the session was killed"
+screen_is_fb0 "after the session was killed"
+
+emu log > "$out/log.txt"
+emu stop
+echo "dev/emulate-transitions: all passed"

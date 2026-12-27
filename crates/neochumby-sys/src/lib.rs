@@ -57,6 +57,8 @@ pub mod fs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod overlay;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod privilege;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;

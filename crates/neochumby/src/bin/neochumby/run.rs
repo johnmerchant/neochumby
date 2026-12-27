@@ -427,6 +427,9 @@ impl<'a, D: Device> Session<'a, D> {
     fn watch(&mut self, mut f: Front<'a>) -> Next<'a> {
         loop {
             neochumby::sleep_ms(self.timing.tick_ms);
+            if let Some(t) = self.transitions.as_mut() {
+                t.keep_screen();
+            }
             if self.device.escaped() {
                 eprintln!("neochumby: escape: ending {} and what it started", f.app.name);
                 let _ = child::end(&mut f.child, self.timing.patience);

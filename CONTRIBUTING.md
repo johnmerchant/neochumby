@@ -301,6 +301,7 @@ passes where, so far:
 | --- | --- | --- |
 | `boot` | passes (CI) | |
 | `smoke` | passes (CI) | |
+| `transitions` | passes (CI) | the emulator's window, not a Chumby's: how smoothly it plays there is unmeasured |
 | `stock` | skipped | the sideload from the stock firmware: the stock profile only, local |
 | `link`, `pairing`, `powercut` | CI's link job | on every push to main and on pull requests touching what they cover (a round over the line takes minutes) |
 
@@ -316,6 +317,15 @@ tap on DOOM opens Doom (without game data it says so and exits, and home
 comes back), the corner hold restarts home, the top button reaches the
 session when it holds it, and `neochumby sensors` on the console sees a
 touch.
+
+**transitions** (`dev/emulate-transitions TREE OUT`, a tree with transitions
+and clock; skipped otherwise): every effect plays between text-mode apps and the
+live app shows after it; the LCD window is off after the boot and after each,
+when the program crashes, the session is killed, or a holder stops writing;
+the program runs as a user of its own, off the network;
+the kernel refuses a window it can't have, or one over another depth. With
+`NEOCHUMBY_EMU_HANDOFF=1`, on a QEMU with `handoff=on`, the machine hands over
+with the window on.
 
 **stock** (`dev/emulate-stock TREE OUT`, a tree from `tools/tree --sideload
 DIR`; the stock profile only): the stock boot runs the hook, the hook loads the
@@ -735,28 +745,49 @@ if let Some(p) = pipe.as_mut() {
 
 ### Transitions
 
-An app may animate the switch from one app to the next: `transition`
-names a binary of its own, and a Chumby plays it when its settings say
+An app may animate the switch from one app to the next: `transition` names a
+binary of its own, and a Chumby plays it when its settings say
 `transition=<app>` (set like `player`; unset, there's no animation). As one
 app leaves, the session copies the screen into the LCD controller's overlay
-(`/dev/fb1`) and makes it opaque, opens the next app beneath it, and waits
-for that app's screen to settle. Then it runs your binary:
-- jailed as your app, with nothing beyond its own directory and `/tmp`
-  (not the screen: the session draws what you write);
-- with `NEOCHUMBY_FROM` and `NEOCHUMBY_TO` naming the two apps;
+(`/dev/fb1`, the graphic window) and turns it on, opaque, opens the next app
+beneath it, and waits for that app's screen to settle. Then it runs your binary:
+- jailed as your app's user, with none of its `access`, no network, and
+  nothing beyond its own directory and `/tmp`
+  (not the screen: the session does what you write);
+- with `NEOCHUMBY_FROM` and `NEOCHUMBY_TO` naming the two apps, and
+  `NEOCHUMBY_EFFECT` if `transition_effect=` is set;
 - with two pictures on stdin, the screen as the first app left it and as
   the second has drawn it, each 320x240 RGB565, little-endian, line after
   line (153,600 bytes), then end of file;
-- showing each frame of that form you write to stdout as it arrives, so
-  pace them yourself, by the clock: the Chumby may not keep up.
+- doing what you write to stdout as it arrives, so pace it yourself, by the
+  clock: the Chumby may not keep up.
 
-When you close stdout, or after 3 seconds, the session ends your binary
-with whatever it started and puts the overlay back, and the live app
-shows. Anything that ends the app beneath cuts the transition short.
-`apps/transitions` is one with nine effects; on a host, `cat from.raw
-to.raw | NEOCHUMBY_EFFECT=melt neochumby-transitions > frames.raw` shows one
-without a Chumby. A kernel without the overlay has no transitions, and Linux 7's
-imxfb doesn't have it yet: until then, a chosen transition only logs that.
+What you write is records (`neochumby_sys::overlay` reads and writes them):
+
+| Record | Does |
+| --- | --- |
+| `F`, 153,600 bytes | the whole overlay |
+| `R` x y w h colour (u16s) | fills a rectangle of the overlay |
+| `P` x y w h (u16s) start (u32) | moves the window, showing the overlay from pixel `start` |
+| `A` alpha (u8) | the window's alpha, 255 opaque |
+| `K` on (u8) | pixels of `overlay::KEY` (0x606C) see-through |
+| `S` | shows `P`, `A` and `K` so far, together; that's a frame |
+
+Under the window the new app runs live: alpha, place and key cost next to
+nothing, so prefer them to whole frames. The controller can't clip: the window
+lies on the screen, its width is a multiple of 16 and neither width nor height
+is 0 (the i.MX21's manual, 26.2.19 and 26.2.22), so to leave by the left or
+top it shrinks, with `start` moved on; to be gone, its alpha is 0. A record
+that breaks these ends the animation.
+
+When you close stdout, or after 3 seconds, the session ends your binary with
+whatever it started and turns the window off, and the live app shows. If you
+crash, or anything else goes wrong, that's the same: no animation, never a stuck
+screen. If the session itself dies or hangs, the kernel turns it off. Anything
+that ends the app beneath cuts the transition short, and an app at another depth
+than 16 bits gets none. `apps/transitions` is one with ten effects; on a host,
+`cat from.raw to.raw | NEOCHUMBY_EFFECT=melt neochumby-transitions > stream`
+shows what one writes.
 
 ### Services
 

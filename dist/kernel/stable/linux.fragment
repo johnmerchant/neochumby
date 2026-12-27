@@ -40,6 +40,8 @@ CONFIG_FW_LOADER=y
 
 # The screen and touch, as the session opens them.
 CONFIG_FB_IMX=y
+# The graphic window, for transitions: off unless the session turns it on.
+CONFIG_FB_IMX_GRAPHIC_WINDOW=y
 CONFIG_INPUT_EVDEV=y
 
 # The console on the screen, where /init's shell runs too, in Spleen 5x8
