@@ -35,7 +35,7 @@ cp "$tmp/payload/neochumbyd" "$stage/usr/bin/neochumbyd"
 cp -R "$tmp/payload/tree" "$stage/usr/lib/neochumbyd/tree"
 cp "$here/deb.d/neochumbyd.service" "$stage/usr/lib/systemd/system/"
 cp "$here/deb.d/default" "$stage/etc/default/neochumbyd"
-cp "$here/deb.d/postinst" "$here/deb.d/prerm" "$stage/DEBIAN/"
+cp "$here/deb.d/postinst" "$here/deb.d/prerm" "$here/deb.d/postrm" "$stage/DEBIAN/"
 {
   echo "neochumbyd and the tree it serves. neochumby's own code:"
   echo
@@ -65,6 +65,6 @@ Description: what a Chumby pairs with
  which paired Chumbys take at their next sync and boot at their next reboot.
 CONTROL
 chmod -R u=rwX,go=rX "$stage"
-chmod 755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/prerm" "$stage/usr/bin/neochumbyd"
+chmod 755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/prerm" "$stage/DEBIAN/postrm" "$stage/usr/bin/neochumbyd"
 mkdir -p "$out"
 dpkg-deb --root-owner-group -Zxz --build "$stage" "$out/neochumbyd_${version}_$arch.deb"

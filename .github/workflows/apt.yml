@@ -1,0 +1,73 @@
+# The apt source for neochumbyd, on GitHub Pages: remade whole from the .debs
+# on the newest APT_KEEP dated releases, signed, and deployed. The release job
+# (ci.yml) starts it once a release has its packages, when the repository
+# variable APT_SOURCE is "on"; it can be run by hand too. CONTRIBUTING.md,
+# "The apt source", says how it is set up.
+#
+# Apart from ci.yml, as the repository allows only the actions on a list: one
+# that isn't on it stops every job of the workflow naming it, and Pages'
+# two needn't be on it until this is used. A failure here leaves the release
+# whole. It runs on main only, so the github-pages environment, which alone
+# holds the signing key, need admit no other ref.
+name: apt source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apt-source
+
+jobs:
+  apt:
+    name: Publish the apt source
+    if: vars.APT_SOURCE == 'on' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      APT_KEEP: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The newest releases' packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Releases from before there was a package have none.
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft or .prerelease | not) | select(any(.assets[]; .name | endswith(".deb"))) | .tag_name' |
+            { grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]+$' || true; } | sort -rV > "$RUNNER_TEMP/tags"
+          [ -s "$RUNNER_TEMP/tags" ] || { echo "::error::No dated release has a .deb yet"; exit 1; }
+          head -n "$APT_KEEP" "$RUNNER_TEMP/tags" | while read -r tag; do
+            gh release download "$tag" -D "$RUNNER_TEMP/debs" -p '*.deb'
+          done
+          ls -l "$RUNNER_TEMP/debs"
+      - name: Lay it out and sign it
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$APT_SIGNING_KEY" ] || { echo "::error::No APT_SIGNING_KEY secret in the github-pages environment"; exit 1; }
+          export GNUPGHOME=$RUNNER_TEMP/gnupg
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          key=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          tools/apt-repo "$RUNNER_TEMP/debs" "$RUNNER_TEMP/site" "$key"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/site
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

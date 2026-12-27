@@ -885,7 +885,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck tools/deb tools/apt-repo tools/deb.d/postinst tools/deb.d/prerm
+      - run: shellcheck tools/deb tools/apt-repo tools/deb.d/postinst tools/deb.d/prerm tools/deb.d/postrm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: server
@@ -943,10 +943,20 @@ jobs:
           sudo test -d "$state/tree/apps/kept"
           sudo rmdir "$state/tree/apps/kept"
           [ "$key" = "$(sudo sha256sum "$state/identity")" ]
+          # Removed and installed again, it runs again; stopped and disabled
+          # by its admin, an upgrade leaves it so.
+          sudo apt-get remove -y neochumbyd
+          if systemctl is-active neochumbyd; then exit 1; fi
+          sudo apt-get install -y "$RUNNER_TEMP/debs/neochumbyd_0.0.1_amd64.deb"
+          active
+          sudo systemctl disable --now neochumbyd
+          sudo apt-get install -y "$RUNNER_TEMP/debs2/neochumbyd_0.0.2_amd64.deb"
+          if systemctl is-active neochumbyd || systemctl is-enabled neochumbyd; then exit 1; fi
           # Removing it leaves the state: the server's key and its pairings.
           sudo apt-get purge -y neochumbyd
           if systemctl is-active neochumbyd; then exit 1; fi
           sudo test -d "$state/tree"
+          [ "$key" = "$(sudo sha256sum "$state/identity")" ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-payloads
@@ -1215,10 +1225,13 @@ jobs:
     timeout-minutes: 200
     permissions:
       contents: write
-      actions: read
+      # To wait for main's run, take its payloads, and start apt.yml.
+      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      # "on" once the apt source is set up (CONTRIBUTING.md, "The apt source").
+      APT_SOURCE: ${{ vars.APT_SOURCE }}
       TAG: ${{ github.event.release.tag_name || inputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1384,7 +1397,9 @@ jobs:
             echo
             echo '## neochumbyd'
             echo
-            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`, also on [our apt source](https://github.com/$GH_REPO#pairing-a-stick-neochumbyd): neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`."
+            also=
+            [ "$APT_SOURCE" != on ] || also=", also on [our apt source](https://github.com/$GH_REPO#pairing-a-stick-neochumbyd)"
+            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`."
             echo
             echo '## Emulator'
             echo
@@ -1393,54 +1408,18 @@ jobs:
           gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes"
           echo "released $TAG: https://github.com/$GH_REPO/releases/tag/$TAG"
 
-  # The apt source, on GitHub Pages, remade after each release from the .debs
-  # on the newest APT_KEEP dated releases, and signed. Its own job, so that a
-  # failure here leaves the release whole, and in the github-pages environment,
-  # which alone holds the signing key (APT_SIGNING_KEY: CONTRIBUTING.md).
-  apt:
-    name: Publish the apt source
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      APT_KEEP: 3
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: The newest releases' packages
+      # The apt source is remade by a workflow of its own (apt.yml says why),
+      # and only once it is set up. Either way, the release is whole by now.
+      - name: Update the apt source
         run: |
-          set -euo pipefail
-          gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' |
-            grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]+$' | head -n "$APT_KEEP" | while read -r tag; do
-              gh release download "$tag" -D "$RUNNER_TEMP/debs" -p '*.deb'
-            done
-          ls -l "$RUNNER_TEMP/debs"
-      - name: Lay it out and sign it
-        env:
-          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-        run: |
-          [ -n "$APT_SIGNING_KEY" ] || { echo "::error::No APT_SIGNING_KEY secret in the github-pages environment"; exit 1; }
-          export GNUPGHOME=$RUNNER_TEMP/gnupg
-          install -d -m 700 "$GNUPGHOME"
-          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
-          key=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
-          tools/apt-repo "$RUNNER_TEMP/debs" "$RUNNER_TEMP/site" "$key"
-          rm -rf "$GNUPGHOME"
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: ${{ runner.temp }}/site
-      - id: deploy
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+          if [ "$APT_SOURCE" = on ]; then
+            gh workflow run apt.yml --ref main ||
+              echo "::warning::$TAG is released, but apt.yml didn't start: run it by hand on main"
+          else
+            why="The apt source wasn't updated: it isn't set up (the repository variable APT_SOURCE isn't \"on\"; CONTRIBUTING.md, \"The apt source\"). The .debs are on the release."
+            echo "::notice::$why"
+            echo "$why" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Publishes one SDK crate to crates.io when its tag is pushed:
   # <crate>-v<version> (CONTRIBUTING.md, "Publishing the SDK crates"), and

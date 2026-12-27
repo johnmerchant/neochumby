@@ -12,14 +12,25 @@ state=/var/lib/neochumbyd
 getent passwd neochumbyd > /dev/null ||
   adduser --system --group --home "$state" --no-create-home --shell /usr/sbin/nologin neochumbyd
 [ -d "$state" ] || install -d -o neochumbyd -g neochumbyd -m 2771 "$state"
-owner=$(stat -c %U:%G "$state")
-rsync -rlpt --delay-updates --chown="$owner" /usr/lib/neochumbyd/tree/ "$state/tree/"
-ln -sfn /usr/bin/neochumbyd "$state/neochumbyd"
+# Apps' uids pass through it to their own directories (SECURITY.md).
+chmod o+x "$state"
+# As the directory's owner, not root: its users can write there, and could
+# have left a link in the way to somewhere only root can write.
+uid=$(stat -c %u "$state") gid=$(stat -c %g "$state")
+as_owner() { setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$@"; }
+if [ -e "$state/tree" ] && [ ! -L "$state/tree" ]; then
+  chown -hR "$uid:$gid" "$state/tree"
+fi
+as_owner rsync -rlpt --delay-updates /usr/lib/neochumbyd/tree/ "$state/tree/"
+as_owner ln -sfn /usr/bin/neochumbyd "$state/neochumbyd"
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload
-  if [ -n "$2" ]; then
-    systemctl try-restart neochumbyd.service
+  # Enabled when first installed; after that, as its admin left it. Removing
+  # the package only stops it, so installing it again starts it again.
+  [ -n "$2" ] || systemctl enable neochumbyd.service
+  if systemctl is-enabled --quiet neochumbyd.service; then
+    systemctl restart neochumbyd.service
   else
-    systemctl enable --now neochumbyd.service
+    systemctl try-restart neochumbyd.service
   fi
 fi
