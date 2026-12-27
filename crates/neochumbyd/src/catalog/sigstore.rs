@@ -1,4 +1,4 @@
-//! "Verified build", checked here: a GitHub artifact attestation for an
+//! A catalog app's signature, checked here: a GitHub artifact attestation for an
 //! app's `.wasm`, as a Sigstore bundle, verified by neochumbyd itself rather
 //! than taken from GitHub's word that one exists. It stays a label, shown to
 //! the owner, never a requirement.
@@ -28,7 +28,7 @@
 //! are made with. Not checked: certificate transparency (the SCTs), Rekor's
 //! inclusion proof (the SET is the log's promise of it), and entries in
 //! Rekor v2 logs, which carry no SET: an attestation logged only there is
-//! unverified here, for now.
+//! refused here, for now.
 
 use std::time::Duration;
 

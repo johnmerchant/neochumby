@@ -207,11 +207,10 @@ impl Service {
         let spec = Spec::parse(&format!("crate:{krate}@{version}"))?;
         self.listed(&spec)?;
         let mut d = match self.known(&spec) {
-            Some(d) => d,
-            None if !may_look_up(&self.chumby) => {
-                return Err("Too many apps looked up: try again in a minute.".into());
-            }
-            None => look_up_one(&self.http, &self.state, &spec)?,
+            // Unsigned when last looked up: its author may have signed it.
+            Some(d) if !unsigned(&d) => d,
+            known if !may_look_up(&self.chumby) => known.ok_or("Too many apps looked up: try again in a minute.")?,
+            _ => look_up_one(&self.http, &self.state, &spec)?,
         };
         if let Some(l) =
             discover::load(&self.state).ok().flatten().and_then(|c| c.apps.into_iter().find(|l| l.name == krate))
@@ -246,8 +245,7 @@ impl Service {
     }
 
     fn known(&self, spec: &Spec) -> Option<wire::Details> {
-        let b = std::fs::read(details_file(&self.state, spec)).ok()?;
-        serde_json::from_slice(&b).ok()
+        known(&self.state, spec)
     }
 
     fn install(&mut self, krate: &str, version: &str, access: &[String], network: &[String]) -> Vec<Answer> {
@@ -315,22 +313,15 @@ impl Service {
         match work {
             Work::Install(plan) => match plan.write(&self.tree, &self.state.join("scratch")) {
                 Ok(_) => {
-                    let label = if plan.verified() { "a verified build" } else { "unverified" };
                     let what = match &plan.previous {
                         Some(p) if !plan.asks_more() => format!(
-                            "updated from {} to {} ({label}; it asks for nothing new), asked by {}",
+                            "updated from {} to {} (it asks for nothing new), asked by {}",
                             p.krate.rsplit_once('@').map_or("?", |(_, v)| v),
                             plan.spec.version,
                             self.chumby
                         ),
-                        Some(_) => format!(
-                            "updated to {} ({label}), asked by {}, approved by the owner",
-                            plan.spec, self.chumby
-                        ),
-                        None => format!(
-                            "installed {} ({label}), asked by {}, approved by the owner",
-                            plan.spec, self.chumby
-                        ),
+                        Some(_) => format!("updated to {}, asked by {}, approved by the owner", plan.spec, self.chumby),
+                        None => format!("installed {}, asked by {}, approved by the owner", plan.spec, self.chumby),
                     };
                     update::log(&self.state, &format!("apps/{}: {what}", plan.spec.app));
                     self.changed = true;
@@ -412,19 +403,30 @@ fn listing(l: &Listing, known: Option<&wire::Details>) -> wire::Listing {
         downloads: l.downloads,
         recent_downloads: l.recent_downloads,
         stars: l.stars,
-        verified: known.filter(|d| d.problem.is_empty()).map(|d| d.verified),
+        verified: known.filter(|d| d.problem.is_empty() || unsigned(d)).map(|d| d.verified),
         refused: known.is_some_and(|d| !d.problem.is_empty() || !d.refused.is_empty()),
     }
+}
+
+/// Whether `d` was refused for want of a signature.
+fn unsigned(d: &wire::Details) -> bool {
+    !d.verified && !d.build.is_empty()
 }
 
 fn details_file(state: &Path, spec: &Spec) -> PathBuf {
     state.join(DETAILS).join(format!("{}@{}.json", spec.name, spec.version))
 }
 
+/// The details of `spec`, if they were kept.
+fn known(state: &Path, spec: &Spec) -> Option<wire::Details> {
+    serde_json::from_slice(&std::fs::read(details_file(state, spec)).ok()?).ok()
+}
+
 /// Finds the details of `spec` by fetching its crate and checking it as an
 /// install does (nothing is written to the tree), from crates.io and
 /// GitHub only, and keeps them unless what went wrong may not happen again
-/// (a download failing, say).
+/// (a download failing, say). An app that isn't signed can't be installed,
+/// and none of its modules is fetched.
 pub fn look_up_one(http: &Http, state: &Path, spec: &Spec) -> Result<wire::Details, String> {
     let toml = install::crate_toml(http, spec)?;
     let (d, keep) = match install::Meta::parse(&toml, spec) {
@@ -433,17 +435,20 @@ pub fn look_up_one(http: &Http, state: &Path, spec: &Spec) -> Result<wire::Detai
             if let Err(e) = install::can_run(&meta) {
                 d.problem = format!("{spec}: {e}");
             }
-            let attestation = install::attestation(http, &meta);
-            // GitHub not answering may not happen again; anything else is
-            // this version's for good.
-            let keep = attestation.as_ref().err().is_none_or(|e| !e.contains("GitHub didn't say"));
-            match attestation {
+            let mut keep = true;
+            match install::attestation(http, &meta) {
                 Ok(v) => (d.verified, d.build) = (true, format!("built by {} in {}", v.workflow, meta.repository)),
-                Err(e) => d.build = e,
+                Err(e) => {
+                    keep = matches!(e, install::Unsigned::Refused(_));
+                    d.build = e.to_string();
+                    if d.problem.is_empty() {
+                        d.problem = d.build.clone();
+                    }
+                }
             }
             // Its size, if its module is on crates.io or GitHub: a module
             // hosted anywhere else is fetched at install, not to show it.
-            if http.is_catalog_source(&meta.app.url) {
+            if d.verified && http.is_catalog_source(&meta.app.url) {
                 match http.get_ok(&meta.app.url, WASM_LIMIT) {
                     Ok(b) if sha256(&b) == meta.app.sha256 && is_bytecode(&b) => d.size = b.len() as u64,
                     Ok(_) => d.problem = format!("{spec}: its app .wasm isn't the one its Cargo.toml pins: refused"),
@@ -471,13 +476,14 @@ pub fn look_up_one(http: &Http, state: &Path, spec: &Spec) -> Result<wire::Detai
     Ok(d)
 }
 
-/// Looks up the details of the best-ranked apps that haven't been yet, a
-/// few seconds apart: `serve` calls it after each refresh.
+/// Looks up the details of the best-ranked apps that haven't been yet, or
+/// weren't signed then, a few seconds apart: `serve` calls it after each
+/// refresh.
 pub fn look_up(http: &Http, state: &Path) {
     let Some(c) = discover::load(state).ok().flatten() else { return };
     for l in c.apps.iter().take(LOOK_UP) {
         let Ok(spec) = Spec::parse(&l.spec()) else { continue };
-        if details_file(state, &spec).exists() {
+        if known(state, &spec).is_some_and(|d| !unsigned(&d)) {
             continue;
         }
         if let Err(e) = look_up_one(http, state, &spec) {
@@ -731,14 +737,14 @@ mod tests {
         assert_eq!(det.title, "WEATHER");
         assert_eq!(det.publisher, "someone");
         assert_eq!(det.access, ["fb", "touch"]);
-        assert!(det.refused.is_empty() && det.problem.is_empty() && !det.compiled && !det.verified);
+        assert!(det.refused.is_empty() && det.problem.is_empty() && !det.compiled && det.verified);
         assert_eq!(det.size, 13);
         assert_eq!(det.description, "Forecasts, by touch");
 
         // Now listed with what was found.
         let Answer::Page(p) = one(svc.ask(Ask::List { from: 0 })) else { panic!() };
         assert_eq!((p.apps[0].title.as_str(), p.apps[0].publisher.as_str()), ("WEATHER", "someone"));
-        assert_eq!(p.apps[0].verified, Some(false));
+        assert_eq!(p.apps[0].verified, Some(true));
 
         // Access other than what it asks is refused before anything waits.
         let install = |access: &[&str]| Ask::Install {
@@ -882,10 +888,7 @@ mod tests {
         let e = request(&st, &format!("approve ABCD-EFGH {token}"));
         assert!(e.starts_with("error no Chumby is asking"), "{e}");
         let log = std::fs::read_to_string(svc.state.join(update::LOG)).unwrap();
-        assert!(
-            log.contains("apps/weather: installed crate:neochumby-weather@1.2.0 (unverified), asked by den"),
-            "{log}"
-        );
+        assert!(log.contains("apps/weather: installed crate:neochumby-weather@1.2.0, asked by den"), "{log}");
     }
 
     /// An update asking for nothing new needs only the Chumby; asking for
@@ -912,10 +915,7 @@ mod tests {
         let m = std::fs::read_to_string(d.join("tree/apps/weather/manifest")).unwrap();
         assert!(m.contains("crate=neochumby-weather@1.2.1"), "{m}");
         let log = std::fs::read_to_string(svc.state.join(update::LOG)).unwrap();
-        assert!(
-            log.contains("updated from 1.2.0 to 1.2.1 (unverified; it asks for nothing new), asked by den"),
-            "{log}"
-        );
+        assert!(log.contains("updated from 1.2.0 to 1.2.1 (it asks for nothing new), asked by den"), "{log}");
 
         // Off: the same kind of update waits.
         update::set_auto_updates(&svc.state, false).unwrap();
@@ -977,10 +977,49 @@ mod tests {
         let bytes = b"\0asm\x01\0\0\0elsewhere".to_vec();
         let app = format!("app = {{ url = \"https://example.com/app.wasm\", sha256 = \"{}\" }}", sha256(&bytes));
         fake.publish(Publish { app: Some(app), ..Publish::default() });
+        fake.attest(&bytes);
         refresh(&fake, &d.join("state"));
         let svc = service(&fake, &d);
         let det = svc.details("neochumby-weather", "1.2.0").unwrap();
         assert_eq!((det.title.as_str(), det.size), ("WEATHER", 0));
-        assert!(!det.verified && det.build.contains("no attestation"), "{}", det.build);
+        assert!(det.verified && det.problem.is_empty(), "{}", det.problem);
+    }
+
+    /// An app that isn't signed is listed as such, and can't be asked for;
+    /// looked up again once its author has signed it, it can.
+    #[test]
+    fn an_unsigned_app_cant_be_asked_for() {
+        let d = temp("chumby-unsigned");
+        let fake = Fake::start();
+        let bytes = fake.publish(Publish { unsigned: true, ..Publish::default() });
+        refresh(&fake, &d.join("state"));
+        let mut svc = service(&fake, &d);
+        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
+        assert!(!det.verified && det.problem.contains("it isn't signed: no attestation"), "{}", det.problem);
+        assert!(fake.requests("/dl/app-1.2.0.wasm").is_empty(), "its module isn't fetched");
+        let Answer::Page(p) = one(svc.ask(Ask::List { from: 0 })) else { panic!() };
+        assert!(p.apps[0].verified == Some(false) && p.apps[0].refused);
+        let ask = ask_install("1.2.0", &["fb", "touch"]);
+        assert!(matches!(&svc.ask(ask.clone())[..], [Answer::Failed(e)] if e.contains("isn't signed")));
+        assert!(requests(&svc.state).is_empty());
+
+        fake.attest(&bytes);
+        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
+        assert!(det.verified && det.problem.is_empty(), "{}", det.problem);
+        assert!(matches!(&svc.ask(ask)[..], [Answer::Waiting { .. }]));
+    }
+
+    /// GitHub not answering refuses it too, but isn't kept.
+    #[test]
+    fn a_signature_that_couldnt_be_checked_isnt_kept() {
+        let d = temp("chumby-no-answer");
+        let fake = Fake::start();
+        let bytes = fake.publish(Publish::default());
+        fake.attestations_fail(&bytes);
+        refresh(&fake, &d.join("state"));
+        let svc = service(&fake, &d);
+        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
+        assert!(!det.verified && det.problem.contains("couldn't be checked"), "{}", det.problem);
+        assert!(!details_file(&d.join("state"), &Spec::parse("crate:neochumby-weather@1.2.0").unwrap()).exists());
     }
 }

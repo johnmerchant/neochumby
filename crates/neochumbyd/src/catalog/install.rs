@@ -9,13 +9,14 @@
 //!    the catalog's access policy. A crate that ships an `.aot`, or names
 //!    one, is refused: an `.aot` is native code, and is only ever compiled
 //!    here.
-//! 3. Each `.wasm` its metadata pins, over HTTPS, checked against its
-//!    sha256 and that it is bytecode, and kept: an asset that later
-//!    changes or goes doesn't change an installed app.
-//! 4. A label, not a requirement: "verified build" if one of GitHub's
-//!    artifact attestations for the app's `.wasm` verifies here, as a
-//!    Sigstore bundle, as built by a workflow of the crate's repository
-//!    (sigstore.rs). Else "unverified", and why.
+//! 3. A signature for each `.wasm` its metadata pins, the app's and its
+//!    companion's: one of GitHub's artifact attestations for that sha256
+//!    must verify here, as a Sigstore bundle, as built by a workflow of
+//!    the crate's repository (sigstore.rs). An app without one is refused,
+//!    whoever asks, and nothing overrides it.
+//! 4. Each `.wasm`, over HTTPS, checked against its sha256 and that it is
+//!    bytecode, and kept: an asset that later changes or goes doesn't
+//!    change an installed app.
 //! 5. [`Plan::summary`] for the owner, who approves it ([`Plan::approve`]):
 //!    on a terminal y/N, else `--yes --access` naming the very access words
 //!    and companion hosts it asks. An update that asks for nothing the
@@ -335,9 +336,8 @@ pub struct Plan {
     pub meta: Meta,
     pub wasm: Vec<u8>,
     pub companion: Option<Vec<u8>>,
-    /// The attestation of the app's `.wasm` that verified, or why none
-    /// did: a label.
-    pub attestation: Result<Verified, String>,
+    /// The attestation of the app's `.wasm` that verified.
+    pub attestation: Verified,
     /// Its owners on crates.io (their logins), if crates.io said.
     pub owners: Option<Vec<String>>,
     /// Its downloads, all and recent, if crates.io said.
@@ -370,6 +370,9 @@ pub fn prepare(http: &Http, spec: &Spec, tree: &Path, wamrc: Option<Wamrc>) -> R
         }
     }
 
+    // Signed, or nothing of it is fetched.
+    let attestation = attestation(http, &meta).map_err(|e| format!("{spec}: {e}"))?;
+
     // Its modules, each checked and kept.
     let fetch = |what: &str, m: &Module| -> Result<Vec<u8>, String> {
         let bytes = http.get_ok(&m.url, WASM_LIMIT).map_err(|e| format!("{spec}: its {what}: {e}"))?;
@@ -384,8 +387,7 @@ pub fn prepare(http: &Http, spec: &Spec, tree: &Path, wamrc: Option<Wamrc>) -> R
     let wasm = fetch("app .wasm", &meta.app)?;
     let companion = meta.companion.as_ref().map(|c| fetch("companion .wasm", c)).transpose()?;
 
-    // The label, and what crates.io says of it: shown, never required.
-    let attestation = attestation(http, &meta);
+    // What crates.io says of it: shown, never required.
     let (owners, downloads) = (owners(http, spec), downloads(http, spec));
 
     Ok(Plan { spec: spec.clone(), meta, wasm, companion, attestation, owners, downloads, wamrc, previous })
@@ -412,25 +414,53 @@ pub fn downloads(http: &Http, spec: &Spec) -> Option<(u64, u64)> {
     Some((v["crate"]["downloads"].as_u64()?, v["crate"]["recent_downloads"].as_u64().unwrap_or(0)))
 }
 
-/// Whether one of GitHub's attestations for `meta`'s app `.wasm` verifies,
-/// as built by a workflow of its repository; else why not.
-pub fn attestation(http: &Http, meta: &Meta) -> Result<Verified, String> {
-    let (owner, repo) = meta.github().ok_or("its repository isn't on GitHub")?;
-    let url = format!("{}/repos/{owner}/{repo}/attestations/sha256:{}", http.sources.github_api, meta.app.sha256);
-    let r = http.get(&url, JSON_LIMIT, None)?;
-    if r.status == 404 {
-        return Err(format!("no attestation of its .wasm in {}", meta.repository));
+/// Why a module isn't taken as signed.
+#[derive(Debug)]
+pub enum Unsigned {
+    /// GitHub couldn't be asked, or didn't answer: asked again, it may.
+    NoAnswer(String),
+    /// It has no attestation, or none that verifies.
+    Refused(String),
+}
+
+impl std::fmt::Display for Unsigned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unsigned::NoAnswer(e) => write!(f, "its signature couldn't be checked: {e}"),
+            Unsigned::Refused(e) => write!(f, "it isn't signed: {e}"),
+        }
     }
-    if r.status != 200 {
-        return Err(format!("GitHub didn't say (HTTP {})", r.status));
+}
+
+/// The attestation of `meta`'s app `.wasm`, if one of GitHub's for each of
+/// its modules, its companion's too, verifies as built by a workflow of its
+/// repository; else why it is refused.
+pub fn attestation(http: &Http, meta: &Meta) -> Result<Verified, Unsigned> {
+    let app = module_attestation(http, meta, "app .wasm", &meta.app)?;
+    if let Some(c) = &meta.companion {
+        module_attestation(http, meta, "companion .wasm", c)?;
     }
-    let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| format!("GitHub's answer: {e}"))?;
-    let expect = Expect { owner: &owner, repo: &repo, sha256: &meta.app.sha256 };
-    let mut why = format!("no attestation of its .wasm in {}", meta.repository);
+    Ok(app)
+}
+
+fn module_attestation(http: &Http, meta: &Meta, what: &str, m: &Module) -> Result<Verified, Unsigned> {
+    let (owner, repo) = meta.github().ok_or_else(|| Unsigned::Refused("its repository isn't on GitHub".into()))?;
+    let none = || Unsigned::Refused(format!("no attestation of its {what} in {}", meta.repository));
+    let url = format!("{}/repos/{owner}/{repo}/attestations/sha256:{}", http.sources.github_api, m.sha256);
+    let r = http.get(&url, JSON_LIMIT, None).map_err(Unsigned::NoAnswer)?;
+    match r.status {
+        200 => {}
+        404 => return Err(none()),
+        s => return Err(Unsigned::NoAnswer(format!("GitHub said HTTP {s}"))),
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&r.body).map_err(|e| Unsigned::NoAnswer(format!("GitHub's answer: {e}")))?;
+    let expect = Expect { owner: &owner, repo: &repo, sha256: &m.sha256 };
+    let mut why = none();
     for a in v["attestations"].as_array().into_iter().flatten().take(16) {
         match sigstore::verify(&http.trust, &a["bundle"], &expect) {
             Ok(v) => return Ok(v),
-            Err(e) => why = format!("its attestation doesn't verify: {e}"),
+            Err(e) => why = Unsigned::Refused(format!("the attestation of its {what} doesn't verify: {e}")),
         }
     }
     Err(why)
@@ -511,11 +541,6 @@ impl Plan {
         [self.meta.access.clone(), self.meta.network.clone()].concat()
     }
 
-    /// Whether it is a verified build.
-    pub fn verified(&self) -> bool {
-        self.attestation.is_ok()
-    }
-
     /// The command that installs it without asking.
     pub fn command(&self) -> String {
         format!("neochumbyd install {} --yes --access {}", self.spec, words(&self.asks()))
@@ -535,13 +560,10 @@ impl Plan {
             s += &format!("  downloads     {all} ({recent} in the last 90 days)\n");
         }
         s += &format!("  repository    {}\n", m.repository);
-        s += &match &self.attestation {
-            Ok(v) => format!(
-                "  build         verified build: its .wasm was built by {} in that repository, signed and logged with Sigstore\n",
-                v.workflow
-            ),
-            Err(why) => format!("  build         UNVERIFIED: {why}\n"),
-        };
+        s += &format!(
+            "  build         signed: built by {} in that repository, logged with Sigstore\n",
+            self.attestation.workflow
+        );
         let none = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
         s += &format!("  access        {}\n", none(&m.access));
         if m.companion.is_some() {
@@ -623,7 +645,6 @@ impl Plan {
         }
         lines.push("source=catalog".into());
         lines.push(format!("crate={}@{}", self.spec.name, self.spec.version));
-        lines.push(format!("verified={}", if self.verified() { "yes" } else { "no" }));
         lines.iter().map(|l| format!("{l}\n")).collect()
     }
 
