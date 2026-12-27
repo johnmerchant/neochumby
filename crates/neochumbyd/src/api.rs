@@ -217,12 +217,6 @@ pub fn handle(api: &Api, tcp: impl Stream + 'static, slot: &mut Slot) -> io::Res
     if !slot.known(&name) {
         return Err(io::Error::other(format!("{name} has {MAX_PER_CHUMBY} connections already")));
     }
-    if !s.post_quantum() {
-        eprintln!(
-            "neochumbyd: {name}: its build is from before the post-quantum key exchange, so this session isn't; \
-             it is once the Chumby has synced and restarted"
-        );
-    }
     s.send(&Msg::Welcome)?;
     s.send(&version::config(&api.state.settings(&name)))?;
     match version::after_config(&mut s, deadline) {
