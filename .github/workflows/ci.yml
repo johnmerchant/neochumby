@@ -1227,6 +1227,9 @@ jobs:
       contents: write
       # To wait for main's run, take its payloads, and start apt.yml.
       actions: write
+      # To attest the packages.
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -1351,6 +1354,9 @@ jobs:
               --source-ref refs/heads/main --deny-self-hosted-runners
             tools/deb "${TAG#v}" "$arch" "$p" "$RUNNER_TEMP/assets"
           done
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/assets/*.deb
 
       # The source of what those packages hold beyond the images, whose own
       # source is beside them: this commit with its submodules, but for
@@ -1399,7 +1405,7 @@ jobs:
             echo
             also=
             [ "$APT_SOURCE" != on ] || also=", also on [our apt source](https://github.com/$GH_REPO#pairing-a-stick-neochumbyd)"
-            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`."
+            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`. Check one with \`gh attestation verify FILE --repo $GH_REPO\`."
             echo
             echo '## Emulator'
             echo
