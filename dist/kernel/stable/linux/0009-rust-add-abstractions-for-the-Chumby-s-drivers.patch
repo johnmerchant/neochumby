@@ -1792,7 +1792,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 +    // SAFETY: `data` is the `Arc` of `request_threaded`, alive until the interrupt is freed.
 +    let handler = unsafe { ArcBorrow::<T>::from_raw(data.cast::<T>()) };
 +    handler.thread();
-+    bindings::irqreturn_IRQ_HANDLED
++    bindings::irqreturn::IRQ_HANDLED
 +}
 +
 +unsafe extern "C" fn free_threaded<T: IrqThread>(data: *mut c_void) {
@@ -2939,9 +2939,9 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 +        }
 +        let dev = hcd.controller();
 +        let dir = if src.is_some() {
-+            bindings::dma_data_direction_DMA_TO_DEVICE
++            bindings::dma_data_direction::DMA_TO_DEVICE
 +        } else {
-+            bindings::dma_data_direction_DMA_FROM_DEVICE
++            bindings::dma_data_direction::DMA_FROM_DEVICE
 +        };
 +        // SAFETY: `dev` is valid, and `buf` is a heap buffer that lives at least to the unmapping.
 +        let dma = unsafe { bindings::chumby_dma_map(dev, buf.as_mut_ptr().cast(), len, dir) };
@@ -2963,9 +2963,9 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 +        }
 +        self.mapped = false;
 +        let dir = if self.to_device {
-+            bindings::dma_data_direction_DMA_TO_DEVICE
++            bindings::dma_data_direction::DMA_TO_DEVICE
 +        } else {
-+            bindings::dma_data_direction_DMA_FROM_DEVICE
++            bindings::dma_data_direction::DMA_FROM_DEVICE
 +        };
 +        // SAFETY: This is the mapping `new` made, undone once.
 +        unsafe { bindings::chumby_dma_unmap(self.dev, self.dma, self.buf.len(), dir) };
@@ -3093,7 +3093,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 +    unsafe extern "C" fn irq(raw: *mut bindings::usb_hcd) -> bindings::irqreturn_t {
 +        // SAFETY: See `hcd`.
 +        T::irq(unsafe { Self::hcd(raw) });
-+        bindings::irqreturn_IRQ_HANDLED
++        bindings::irqreturn::IRQ_HANDLED
 +    }
 +
 +    unsafe extern "C" fn reset(raw: *mut bindings::usb_hcd) -> c_int {
