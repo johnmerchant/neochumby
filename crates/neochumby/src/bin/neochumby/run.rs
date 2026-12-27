@@ -934,9 +934,11 @@ mod tests {
     /// starts, then runs `body` with $runs (how many times `tag` has
     /// started, this one included), `ask` (writes a line to the pipe) and
     /// `end` (ends the session, as a restart does, and waits for that).
+    /// In bash: dash's `>&N` takes one digit, and with other tests' files open
+    /// the pipe's descriptor can be 10 or more.
     fn script(path: &Path, tag: &str, body: &str) {
         let script = format!(
-            "#!/bin/sh\nlog=\"$NEOCHUMBY_ROOT/log\"\necho \"{tag} $NEOCHUMBY_REASON\" >> \"$log\"\n\
+            "#!/usr/bin/env bash\nlog=\"$NEOCHUMBY_ROOT/log\"\necho \"{tag} $NEOCHUMBY_REASON\" >> \"$log\"\n\
              runs=$(grep -c '^{tag} ' \"$log\")\nask() {{ echo \"$1\" >&\"$NEOCHUMBY_SESSION\"; }}\n\
              end() {{ touch \"$NEOCHUMBY_ROOT/end\"; exec sleep 30; }}\n{body}\n"
         );
