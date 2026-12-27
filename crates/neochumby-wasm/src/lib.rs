@@ -6,7 +6,9 @@
 //!
 //! 1. reads the app's manifest, and refuses a catalog app anything a
 //!    catalog app is never given ([`grant::catalog_allowed`]);
-//! 2. opens what the app's `access` grants, and nothing else;
+//! 2. opens what the app's `access` grants and, for a frontend its owner
+//!    approved, the one connection to its app's service
+//!    ([`manifest::Manifest::service`]), and nothing else;
 //! 3. loads the module: its `.aot` if the tree's record says it is this
 //!    `.wasm`'s, compiled for this runner ([`aot`]), else the bytecode, for
 //!    WAMR's fast interpreter;

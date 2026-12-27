@@ -14,14 +14,20 @@ use crate::manifest::Manifest;
 /// belongs to its companion on the server.
 pub const NEVER_FOR_CATALOG: &[&str] = &["root", "system", "terminal", "logs", "network"];
 
+/// What `needs` says of an import only a frontend has: not an access word,
+/// but `frontend` in the manifest.
+const FRONTEND: &str = "frontend";
+
 /// What the host's import `module`.`name` needs granted: `Some("")` for
-/// nothing, `Some(word)` for an access word, None for no such import.
+/// nothing, `Some(word)` for an access word (or `frontend`, the manifest's
+/// key), None for no such import.
 pub fn needs(module: &str, name: &str) -> Option<&'static str> {
     match (module, name) {
         ("wasi_snapshot_preview1", n) if crate::host::WASI.iter().any(|f| f.name == n) => Some(""),
         ("neochumby", "fb_size" | "fb_fill" | "fb_blit" | "fb_text") => Some("fb"),
         ("neochumby", "touch_poll") => Some("touch"),
         ("neochumby", "accel") => Some("accel"),
+        ("neochumby", "service_read" | "service_write" | "service_wait") => Some(FRONTEND),
         ("neochumby", n) if crate::host::ALWAYS.contains(&n) => Some(""),
         _ => None,
     }
@@ -37,7 +43,10 @@ pub fn check(imports: &[Import], manifest: &Manifest) -> Result<(), String> {
         }
         match needs(&i.module, &i.name) {
             None => return Err(format!("it imports {what}, which the host doesn't have")),
-            Some(w) if !w.is_empty() && !manifest.grants(w) => {
+            Some(FRONTEND) if manifest.frontend.is_none() => {
+                return Err(format!("it imports {what}, which needs a \"frontend\" in its manifest"));
+            }
+            Some(w) if !w.is_empty() && w != FRONTEND && !manifest.grants(w) => {
                 return Err(format!("it imports {what}, which needs \"{w}\" in its access"));
             }
             Some(_) if !i.linked => return Err(format!("it imports {what} with the wrong type")),
@@ -76,6 +85,17 @@ mod tests {
         assert!(e.contains("neochumby.fb_blit") && e.contains("\"fb\""), "{e}");
         assert!(check(&[import("neochumby", "now_ms", true)], &granted(&[])).is_ok());
         assert!(check(&[import("neochumby", "touch_poll", true)], &granted(&["fb"])).is_err());
+    }
+
+    #[test]
+    fn only_a_frontend_has_a_service() {
+        let reads = [import("neochumby", "service_read", true)];
+        // As an access word it's nothing.
+        let e = check(&reads, &granted(&["fb", "frontend"])).unwrap_err();
+        assert!(e.contains("neochumby.service_read") && e.contains("\"frontend\" in its manifest"), "{e}");
+        let frontend = Manifest { frontend: Some("airplay".into()), ..Manifest::default() };
+        assert!(check(&reads, &frontend).is_ok());
+        assert!(check(&[import("neochumby", "fb_fill", true)], &frontend).is_err());
     }
 
     #[test]

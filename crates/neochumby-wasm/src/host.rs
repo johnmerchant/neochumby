@@ -4,9 +4,11 @@
 //! - `neochumby`: drawing as whole operations (fills, blits, text, run by
 //!   native code, not as per-pixel wasm), touches, the accelerometer, the
 //!   time and the local time zone's offset, sleeping, the log and the
-//!   session's request pipe. Each needs its
-//!   access word ([`crate::grant`]), and also checks it holds what that
-//!   word gave it, so an ungranted call can only trap.
+//!   session's request pipe; and, for a frontend, its app's service. Each
+//!   needs its access word, or the manifest's `frontend`
+//!   ([`crate::grant`]), and also checks it holds what that gave it, so an
+//!   ungranted call can only trap. (A frontend the owner hasn't approved
+//!   has no service: its calls find it closed.)
 //! - `wasi_snapshot_preview1`, deliberately small, so that a program built
 //!   for `wasm32-wasip1` (Rust's std, or C with wasi-libc) runs as it is:
 //!   stdin, stdout and stderr and nothing else (no preopened directories,
@@ -17,7 +19,9 @@
 //! Every pointer a module passes is checked against its memory: out of
 //! bounds traps.
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use neochumby_wamr::{Caller, Func, Memory, Trap, Val};
@@ -55,6 +59,51 @@ pub trait Input: Read {
     fn ready(&mut self, timeout_ms: i32) -> bool;
 }
 
+/// A frontend's connection to its app's service, which may be waited on
+/// with stdin.
+pub trait Service: Read + Write {
+    /// Whether stdin and the service have something to read (or have
+    /// closed), waiting up to `timeout_ms` for either (forever if
+    /// negative).
+    fn wait(&mut self, timeout_ms: i32) -> [bool; 2];
+}
+
+/// The connection, as the runner opens it: before the lock-down, after
+/// which nothing opens another.
+pub struct Connection(File);
+
+impl Connection {
+    /// `sock`, which must not wait (O_NONBLOCK), as setting that is more
+    /// than the filter allows. A File, for read(2) and write(2): a
+    /// `UnixStream` uses recv(2) and send(2), which it doesn't allow.
+    pub fn new(sock: OwnedFd) -> Connection {
+        Connection(File::from(sock))
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Service for Connection {
+    fn wait(&mut self, timeout_ms: i32) -> [bool; 2] {
+        neochumby_sys::fd::readable(&[io::stdin().as_fd(), self.0.as_fd()], timeout_ms)
+            .map_or([true, true], |r| [r[0], r[1]])
+    }
+}
+
 /// What the host functions work with: only what the app was granted.
 pub struct Host {
     pub stdin: Option<Box<dyn Input>>,
@@ -66,6 +115,9 @@ pub struct Host {
     pub touch: Option<Box<dyn Touchscreen>>,
     /// `accel`: a reading of the three axes.
     pub accel: Option<Box<dyn FnMut() -> Option<[i32; 3]>>>,
+    /// `frontend`, approved by the owner: the connection to its app's
+    /// service, until it closes.
+    pub service: Option<Box<dyn Service>>,
     /// The session's request pipe, for `request`.
     pub session: Option<Box<dyn Write>>,
     /// Random bytes (/dev/urandom, opened before the lock-down).
@@ -91,6 +143,7 @@ impl Host {
             screen: None,
             touch: None,
             accel: None,
+            service: None,
             session: None,
             random,
             sleep: |ms| std::thread::sleep(std::time::Duration::from_millis(ms.into())),
@@ -256,8 +309,75 @@ fn request(c: &mut Caller<'_>, a: &[u64]) -> Result<u64, Trap> {
     Ok(if ok { 0 } else { -1i32 as u32 as u64 })
 }
 
+/// `service_read(ptr, len) -> n`: up to `len` bytes from the service, as
+/// many as one read gives, without waiting: 0 once it has closed (or there
+/// is none), -1 if nothing has come.
+fn service_read(c: &mut Caller<'_>, a: &[u64]) -> Result<u64, Trap> {
+    let (mem, host) = split(c)?;
+    let buf = mem.bytes_mut(u(a[0]), u(a[1]))?;
+    let Some(s) = host.service.as_mut() else { return Ok(0) };
+    if buf.is_empty() {
+        return Ok(NOTHING);
+    }
+    match s.read(buf) {
+        Ok(n) if n > 0 => Ok(n as u64),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(NOTHING),
+        _ => {
+            close_service(host);
+            Ok(0)
+        }
+    }
+}
+
+/// `service_write(ptr, len) -> n`: up to `len` bytes to the service, as
+/// many as it has room for, without waiting: 0 once it has closed (or
+/// there is none), -1 if it has no room.
+fn service_write(c: &mut Caller<'_>, a: &[u64]) -> Result<u64, Trap> {
+    let (mem, host) = split(c)?;
+    let buf = mem.bytes(u(a[0]), u(a[1]))?;
+    let Some(s) = host.service.as_mut() else { return Ok(0) };
+    if buf.is_empty() {
+        return Ok(NOTHING);
+    }
+    match s.write(buf) {
+        Ok(n) if n > 0 => Ok(n as u64),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(NOTHING),
+        _ => {
+            close_service(host);
+            Ok(0)
+        }
+    }
+}
+
+/// `service_wait(timeout_ms) -> bits`: waits until stdin (1) or the
+/// service (2) has something to read, or has closed, or for `timeout_ms`
+/// (forever if negative). A service that has been found closed is no
+/// longer waited for.
+fn service_wait(c: &mut Caller<'_>, a: &[u64]) -> Result<u64, Trap> {
+    let host = host(c)?;
+    let ms = a[0] as u32 as i32;
+    let [stdin, service] = match (host.service.as_mut(), host.stdin.as_mut()) {
+        (Some(s), _) => s.wait(ms),
+        (None, Some(i)) => [i.ready(ms), false],
+        (None, None) => {
+            (host.sleep)(ms.max(0) as u32);
+            [false, false]
+        }
+    };
+    Ok(u64::from(stdin) | u64::from(service) << 1)
+}
+
+/// -1, as `service_read` and `service_write` return it.
+const NOTHING: u64 = -1i32 as u32 as u64;
+
+/// Forgets a service that has closed. The descriptor stays open, unused,
+/// until the runner exits.
+fn close_service(host: &mut Host) {
+    std::mem::forget(host.service.take());
+}
+
 /// The `neochumby` module.
-pub static NEOCHUMBY: [Func; 11] = [
+pub static NEOCHUMBY: [Func; 14] = [
     Func { name: "fb_size", params: &[], result: Some(I), call: fb_size },
     Func { name: "fb_fill", params: &[I, I, I, I, I], result: None, call: fb_fill },
     Func { name: "fb_blit", params: &[I, I, I, I, I, I], result: None, call: fb_blit },
@@ -269,6 +389,9 @@ pub static NEOCHUMBY: [Func; 11] = [
     Func { name: "sleep_ms", params: &[I], result: None, call: sleep_ms },
     Func { name: "log", params: &[I, I], result: None, call: log },
     Func { name: "request", params: &[I, I], result: Some(I), call: request },
+    Func { name: "service_read", params: &[I, I], result: Some(I), call: service_read },
+    Func { name: "service_write", params: &[I, I], result: Some(I), call: service_write },
+    Func { name: "service_wait", params: &[I], result: Some(I), call: service_wait },
 ];
 
 // ---- wasi_snapshot_preview1 ----

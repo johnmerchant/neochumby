@@ -16,6 +16,10 @@
 //! (NEOCHUMBY_LISTENER), so no app can take another's name first. A
 //! frontend, or an app's exec, takes only a socket the session made.
 //!
+//! A frontend built as WebAssembly (`wasm=`) is approved, opened and let in
+//! the same way: its exec is the wasm runner, under the frontend's own uid,
+//! which makes the connection for it.
+//!
 //! An app has at most one approved frontend. One that isn't here, has no
 //! exec, can't run here, or whose manifest names another app, is refused,
 //! with the reason logged, and the app opens as itself.
@@ -165,6 +169,10 @@ mod tests {
         );
         assert_eq!(eligible(&apps, "somafm", "radio").err(), Some("the app it's for isn't here"));
         assert_eq!(eligible(&apps, "airplay", "gone").err(), Some("no such app here"));
+        // A wasm one, by the same approval: its exec is the runner (apps::load).
+        apps[1].wasm = Some("nowplaying.wasm".into());
+        assert_eq!(resolve(&apps, settings(&[("frontend_airplay", "nowplaying")])).len(), 1);
+        assert!(resolve(&apps, settings(&[])).is_empty());
         apps[1].exec = None;
         assert!(resolve(&apps, settings(&[("frontend_airplay", "nowplaying")])).is_empty());
     }
