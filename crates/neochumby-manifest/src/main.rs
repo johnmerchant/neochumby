@@ -25,7 +25,7 @@
 //!
 //! `frontend` names another app that this one shows in its place, through
 //! that app's service (neochumby::service), once the owner approves it: it
-//! needs an `exec`, and may draw in text mode or with `fb`.
+//! needs an `exec` or a `wasm`, and may draw in text mode or with `fb`.
 //!
 //! `wasm` names a binary built for `wasm32-wasip1` in place of an `exec`,
 //! run by the session's wasm runner (docs/proposals/0003-wasm-apps.md); the
@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn a_frontend_names_another_app_and_has_an_exec() {
+    fn a_frontend_names_another_app_and_has_an_exec_or_a_wasm() {
         let m =
             manifest(&wrap("exec = \"neochumby-x\"\nfrontend = \"airplay\"\naccess = [\"fb\", \"touch\"]")).unwrap();
         assert_eq!(m, "exec=neochumby-x\naccess=fb,touch\nfrontend=airplay\n");
@@ -240,7 +240,10 @@ mod tests {
             let e = manifest(&wrap(&format!("exec = \"neochumby-x\"\n{bad}"))).unwrap_err();
             assert!(e.starts_with("frontend:"), "{bad}: {e}");
         }
-        assert!(manifest(&wrap("service = \"neochumby-x\"\nfrontend = \"airplay\"")).unwrap_err().contains("exec"));
+        let m = manifest(&wrap("wasm = \"neochumby-x\"\nfrontend = \"airplay\"")).unwrap();
+        assert_eq!(m, "wasm=neochumby-x.wasm\nfrontend=airplay\n");
+        let e = manifest(&wrap("service = \"neochumby-x\"\nfrontend = \"airplay\"")).unwrap_err();
+        assert!(e.contains("an exec or a wasm"), "{e}");
         assert!(manifest(&wrap("exec = \"neochumby-x\"\nfrontend = \"x\"")).unwrap_err().contains("own"));
     }
 

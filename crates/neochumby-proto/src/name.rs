@@ -165,11 +165,13 @@ hash! {
 
 impl Sha256 {
     /// The digest of `data`.
+    #[cfg(not(target_family = "wasm"))]
     pub fn of(data: &[u8]) -> Sha256 {
         ring::digest::digest(&ring::digest::SHA256, data).into()
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<ring::digest::Digest> for Sha256 {
     /// A finished SHA-256: any other algorithm's is another length.
     fn from(d: ring::digest::Digest) -> Sha256 {

@@ -18,6 +18,9 @@ pub struct Manifest {
     pub catalog: bool,
     /// It has a companion.
     pub companion: bool,
+    /// `frontend=`: the app it shows in its place, once the owner approves
+    /// it.
+    pub frontend: Option<String>,
 }
 
 impl Manifest {
@@ -39,7 +42,15 @@ impl Manifest {
             aot_sha256: field("aot-sha256"),
             catalog: field("source").as_deref() == Some("catalog"),
             companion: field("companion").is_some(),
+            frontend: field("frontend"),
         }
+    }
+
+    /// The app whose service it may reach, as a frontend: the one its own
+    /// manifest names, and only if the session says the owner approved it
+    /// for that one (`approved`, from NEOCHUMBY_FRONTEND).
+    pub fn service<'a>(&'a self, approved: Option<&str>) -> Option<&'a str> {
+        self.frontend.as_deref().filter(|f| approved == Some(*f))
     }
 
     /// Whether `access` lists `word`.
@@ -65,5 +76,17 @@ mod tests {
         assert_eq!((m.aot_key.as_deref(), m.aot_sha256.as_deref()), (Some("k"), Some("ab")));
         assert!(m.catalog && !m.companion && m.grants("touch") && !m.grants("speaker"));
         assert_eq!(Manifest::parse("exec=x\n", Path::new("/")), Manifest::default());
+    }
+
+    #[test]
+    fn a_service_needs_the_manifest_and_the_owner() {
+        let m = Manifest::parse("wasm=x.wasm\nfrontend=airplay\n", Path::new("/"));
+        assert_eq!(m.service(Some("airplay")), Some("airplay"));
+        assert_eq!(m.service(None), None, "not approved");
+        assert_eq!(m.service(Some("radio")), None, "approved for another");
+        // Approved, but it doesn't say it's a frontend; a catalog app's
+        // manifest never does (neochumbyd writes it).
+        let m = Manifest::parse("wasm=x.wasm\nsource=catalog\n", Path::new("/"));
+        assert_eq!(m.service(Some("airplay")), None);
     }
 }

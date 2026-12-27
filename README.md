@@ -45,7 +45,7 @@ is Linux 7 (`dist/`).
 | `crates/neochumby-ncurses` | [ncurses](https://invisible-island.net/ncurses/) (6.6, a submodule), built static with the terminal's `linux` (and xterm-256color) compiled in, for the apps whose programs use curses (or, in a tree, the same built shared, by `tools/linux-libs`) | MIT, and ncurses' own X11-style licence |
 | `crates/neochumbyd` | The server a stick is paired with: its apps synced to the stick, and the apps' server halves, native or WebAssembly under [Wasmtime](https://wasmtime.dev) (the `wasm-companions` feature, which release builds have) | MIT; Wasmtime is Apache-2.0 WITH LLVM-exception |
 | `apps/home` | neochumby-home, the app list, in text mode: the installed apps, the time | MIT |
-| `apps/airplay` | AirPlay: a receiver per Chumby on neochumbyd, played on the Chumby's speaker, with a now-playing screen in text mode; and `neochumby-airplay-proto`, its messages, for frontends of other apps | MIT |
+| `apps/airplay` | AirPlay: a receiver per Chumby on neochumbyd, played on the Chumby's speaker, with a now-playing screen in text mode; and `neochumby-airplay-proto`, its messages, for frontends of other apps, with the same screen built as WebAssembly for an example (`apps/airplay/wasm`) | MIT |
 | `apps/catalog` | GET APPS: the catalog on the Chumby, in text mode, from its neochumbyd, which installs an app only once its owner has approved it on the Chumby and on the server | MIT |
 | `apps/logs` | LOGS: the Chumby's logs (the session's, the kernel's, /tmp and /var/log), and with a neochumbyd the host's, followed and scrolled by touch | MIT |
 | `apps/doom` | Doom: [doomgeneric](https://github.com/ozkl/doomgeneric) (e257a095, a submodule) with a Rust platform layer | GPL-2.0 |
@@ -232,7 +232,8 @@ An app can use any of these keys:
 - **`frontend`:** an app that shows another, through that app's service:
   an AirPlay screen of your own, say. The owner approves it with
   `neochumbyd set NAME frontend_airplay=<app>`; it is then opened wherever
-  AirPlay would be, and AirPlay's service talks to it
+  AirPlay would be, and AirPlay's service talks to it. It has an `exec` or
+  a `wasm`: the wasm runner makes a wasm one's connection, to that app only
   ([CONTRIBUTING](CONTRIBUTING.md#writing-an-airplay-frontend)).
 - **`transition`:** a binary that animates the switch from one app to the
   next, when this Chumby's settings name its app (`neochumbyd set NAME

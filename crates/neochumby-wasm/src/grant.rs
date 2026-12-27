@@ -10,7 +10,10 @@ use neochumby_wamr::{Import, ImportKind};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Nothing,
+    /// A word of its `access`.
     Word(Word),
+    /// `frontend` in its manifest: only a frontend has a service.
+    Frontend,
 }
 
 /// What the host's import `module`.`name` needs; None for no such import.
@@ -20,6 +23,7 @@ pub fn needs(module: &str, name: &str) -> Option<Need> {
         ("neochumby", "fb_size" | "fb_fill" | "fb_blit" | "fb_text") => Some(Need::Word(Word::Fb)),
         ("neochumby", "touch_poll") => Some(Need::Word(Word::Touch)),
         ("neochumby", "accel") => Some(Need::Word(Word::Accel)),
+        ("neochumby", "service_read" | "service_write" | "service_wait") => Some(Need::Frontend),
         ("neochumby", n) if crate::host::ALWAYS.contains(&n) => Some(Need::Nothing),
         _ => None,
     }
@@ -35,6 +39,9 @@ pub fn check(imports: &[Import], manifest: &Manifest) -> Result<(), String> {
         }
         match needs(&i.module, &i.name) {
             None => return Err(format!("it imports {what}, which the host doesn't have")),
+            Some(Need::Frontend) if manifest.frontend.is_none() => {
+                return Err(format!("it imports {what}, which needs a \"frontend\" in its manifest"));
+            }
             Some(Need::Word(w)) if !manifest.access.has(w) => {
                 return Err(format!("it imports {what}, which needs \"{w}\" in its access"));
             }
@@ -46,8 +53,12 @@ pub fn check(imports: &[Import], manifest: &Manifest) -> Result<(), String> {
 }
 
 /// Whether a catalog app's `manifest` asks for anything a catalog app is
-/// never given ([`Word::never_for_catalog`]).
+/// never given: some words ([`Word::never_for_catalog`]), and another app's
+/// service.
 pub fn catalog_allowed(manifest: &Manifest) -> Result<(), String> {
+    if manifest.frontend.is_some() {
+        return Err("a catalog app is never another app's frontend".into());
+    }
     match manifest.access.words().find(|w| w.never_for_catalog()) {
         Some(w) => Err(format!("a catalog app is never granted \"{w}\"")),
         None => Ok(()),
@@ -77,6 +88,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_frontend_has_a_service() {
+        let reads = [import("neochumby", "service_read", true)];
+        let e = check(&reads, &granted(&Word::ALL)).unwrap_err();
+        assert!(e.contains("neochumby.service_read") && e.contains("\"frontend\" in its manifest"), "{e}");
+        let frontend = Manifest { frontend: Some("airplay".parse().unwrap()), ..Manifest::default() };
+        assert!(check(&reads, &frontend).is_ok());
+        assert!(check(&[import("neochumby", "fb_fill", true)], &frontend).is_err());
+    }
+
+    #[test]
     fn unknown_unlinked_and_non_functions_are_refused() {
         let none = granted(&[Word::Fb, Word::Touch, Word::Speaker, Word::Accel, Word::Network, Word::System]);
         for i in [
@@ -98,5 +119,7 @@ mod tests {
         for w in Word::ALL.into_iter().filter(|w| w.never_for_catalog()) {
             assert!(catalog_allowed(&granted(&[Word::Fb, w])).unwrap_err().contains(w.as_str()));
         }
+        let frontend = Manifest { frontend: Some("airplay".parse().unwrap()), ..granted(&[Word::Fb]) };
+        assert!(catalog_allowed(&frontend).unwrap_err().contains("frontend"));
     }
 }

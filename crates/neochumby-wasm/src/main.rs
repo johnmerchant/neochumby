@@ -140,6 +140,40 @@ fn grant_devices(_: &mut Host, manifest: &Manifest) -> Result<(), String> {
     }
 }
 
+/// Connects a frontend to its app's service, now, before the lock-down:
+/// only the app its manifest names, and only if the session says the owner
+/// approved it. Without, it runs, and finds its service closed. In text
+/// mode, its terminal is made raw, so that touches (mouse reports) come as
+/// they are made: the module has no call to do it.
+#[cfg(target_arch = "arm")]
+fn connect_service(host: &mut Host, name: &str, manifest: &Manifest) {
+    let Some(of) = &manifest.frontend else { return };
+    if !manifest.access.has(Word::Fb)
+        && let Err(e) = neochumby_sys::pty::raw(&std::io::stdin())
+    {
+        eprintln!("neochumby-wasm: {name}: raw mode: {e}");
+    }
+    let Some(app) = manifest.service_for(neochumby::service::frontend_of().as_ref()) else {
+        eprintln!("neochumby-wasm: {name}: not approved as {of}'s frontend: no connection to its service");
+        return;
+    };
+    match neochumby::service::connect(app).and_then(|s| s.set_nonblocking(true).map(|()| s)) {
+        Ok(s) => {
+            host.service = Some(Box::new(neochumby_wasm::host::Connection::new(s.into())));
+            eprintln!("neochumby-wasm: {name}: connected to {app}'s service");
+        }
+        Err(e) => eprintln!("neochumby-wasm: {name}: {app}'s service: {e}"),
+    }
+}
+
+/// Elsewhere there are no services.
+#[cfg(not(target_arch = "arm"))]
+fn connect_service(_: &mut Host, name: &str, manifest: &Manifest) {
+    if let Some(of) = &manifest.frontend {
+        eprintln!("neochumby-wasm: {name}: there is no {of} here to be a frontend for");
+    }
+}
+
 /// Local time's offset from UTC now, in seconds, from the C library's zone.
 fn utc_offset_s() -> i32 {
     let now =
@@ -221,6 +255,7 @@ fn main() -> ExitCode {
     if let Err(e) = grant_devices(&mut host, &manifest) {
         return refuse(&name, &e);
     }
+    connect_service(&mut host, &name, &manifest);
 
     let wasm = match std::fs::read(&wasm_path) {
         Ok(b) => b,

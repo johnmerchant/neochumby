@@ -413,8 +413,6 @@ pub struct Manifest {
     pub catalog: bool,
     /// The crate it was installed from, for a person to read.
     pub krate: Option<String>,
-    /// `verified=yes`, or `no`: whether the build it was installed from was.
-    pub verified: Option<bool>,
 }
 
 /// An empty manifest's: nothing, and `interrupt` as it is unless said.
@@ -443,7 +441,6 @@ impl Default for Manifest {
             frontend: None,
             catalog: false,
             krate: None,
-            verified: None,
         }
     }
 }
@@ -518,13 +515,6 @@ impl Manifest {
                 }
                 "source" => Err(format!("{v:?} is not catalog")),
                 "crate" => text(v).map(|v| m.krate = Some(v)),
-                "verified" => match v {
-                    "yes" | "no" => {
-                        m.verified = Some(v == "yes");
-                        Ok(())
-                    }
-                    _ => Err(format!("{v:?} is not yes or no")),
-                },
                 _ => m.set(k, v),
             };
             set.map_err(|e| format!("{k}: {e}"))?;
@@ -605,17 +595,28 @@ impl Manifest {
             }
         }
         if let Some(app) = &self.frontend {
-            if self.exec.is_none() {
-                return Err("frontend: a frontend is opened in its app's place, so it needs an exec".into());
+            if !front {
+                return Err("frontend: a frontend is opened in its app's place, so it needs an exec or a wasm".into());
             }
             if *app == name {
                 return Err("frontend: an app is its own frontend already".into());
+            }
+            if self.catalog {
+                return Err("frontend: an app from the catalog is never another's frontend".into());
             }
         }
         if self.companion.is_some() && self.needs == Needs::Nothing {
             return Err(r#"companion: only a neochumbyd runs it; set neochumbyd = "required" or "optional""#.into());
         }
         Ok(())
+    }
+
+    /// The app whose service it may reach, as a frontend: the one its own
+    /// manifest names, only if the owner approved it for that one
+    /// (`approved`, from the session), and never for an app from the
+    /// catalog, whatever its manifest names.
+    pub fn service_for(&self, approved: Option<&Name>) -> Option<&Name> {
+        self.frontend.as_ref().filter(|f| !self.catalog && approved == Some(*f))
     }
 }
 
@@ -647,7 +648,6 @@ impl fmt::Display for Manifest {
             frontend,
             catalog,
             krate,
-            verified,
         } = self;
         let mut line = |k: &str, v: Option<&dyn fmt::Display>| match v {
             Some(v) => writeln!(f, "{k}={v}"),
@@ -685,8 +685,7 @@ impl fmt::Display for Manifest {
         line("tap", some(&(!tap.is_empty()).then(|| escape(tap))))?;
         line("frontend", some(frontend))?;
         line("source", some(&catalog.then_some("catalog")))?;
-        line("crate", some(krate))?;
-        line("verified", some(&verified.map(|v| if v { "yes" } else { "no" })))
+        line("crate", some(krate))
     }
 }
 
@@ -754,7 +753,7 @@ mod tests {
              service=w-service\ncompanion=companion.wasm\nnetwork=api.example.com,b.example.com\nserver=w-server\n\
              listen=80,8443\nneochumbyd=required\nstart=true\nbutton=true\ninterrupt=false\nplayer=true\n\
              transition=w-wipe\naccess=fb,touch,speaker\nfont=mine.psfu\ntap=\\n\\x3d\\e[A\\\\\nfrontend=airplay\n\
-             source=catalog\ncrate=neochumby-weather@1.2.0\nverified=no\n"
+             source=catalog\ncrate=neochumby-weather@1.2.0\n"
         );
         let m = Manifest::parse(&all).unwrap();
         assert_eq!(m.to_string(), all);
@@ -815,6 +814,22 @@ mod tests {
             assert!(Manifest::parse(bad).is_err(), "{bad:?}");
         }
         assert!(Manifest::parse(&"\n".repeat(MAX_LEN + 1)).unwrap_err().contains("longer"));
+    }
+
+    #[test]
+    fn a_service_needs_the_manifest_and_the_owner_and_no_catalog() {
+        let (airplay, radio): (Name, Name) = ("airplay".parse().unwrap(), "radio".parse().unwrap());
+        let m = Manifest::parse("wasm=x.wasm\nfrontend=airplay\n").unwrap();
+        assert_eq!(m.check("x"), Ok(()));
+        assert_eq!(m.service_for(Some(&airplay)), Some(&airplay));
+        assert_eq!(m.service_for(None), None, "not approved");
+        assert_eq!(m.service_for(Some(&radio)), None, "approved for another");
+        let m = Manifest::parse("wasm=x.wasm\n").unwrap();
+        assert_eq!(m.service_for(Some(&airplay)), None, "not a frontend");
+        // Named and approved, but it came from the catalog.
+        let m = Manifest::parse("wasm=x.wasm\nfrontend=airplay\nsource=catalog\n").unwrap();
+        assert_eq!(m.service_for(Some(&airplay)), None);
+        assert!(m.check("x").unwrap_err().contains("catalog"));
     }
 
     #[test]

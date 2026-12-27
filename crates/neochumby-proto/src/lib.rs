@@ -38,25 +38,37 @@
 //! [`Name`], a key, the [`Settings`] a [`Msg::Config`] brings. An app's
 //! `manifest` in the tree is a [`Manifest`], to all that read one. What an app and its companion say to each other
 //! is the app's own business; [`channel`] carries it as typed messages.
+//!
+//! Built for WebAssembly, for an app the wasm runner runs, it has the
+//! messages, frames, channels and settings, and nothing that makes a
+//! connection: no TLS, no keys and no [`Stream`].
 
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(not(target_family = "wasm"))]
+use std::io::{Read, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
 pub mod catalog;
 pub mod channel;
 pub mod dev;
+#[cfg(not(target_family = "wasm"))]
 mod identity;
 pub mod manifest;
 mod msg;
+#[cfg(not(target_family = "wasm"))]
 pub mod mux;
 mod name;
+#[cfg(not(target_family = "wasm"))]
 pub mod pq;
 pub mod server;
 pub mod settings;
+#[cfg(not(target_family = "wasm"))]
 pub mod version;
 pub use manifest::Manifest;
 pub use msg::{Config, Msg, ScreenSize, SyncDone, SyncEntry};
@@ -111,14 +123,18 @@ pub mod frame {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 mod tls;
 
+#[cfg(not(target_family = "wasm"))]
 pub use identity::Identity;
+#[cfg(not(target_family = "wasm"))]
 pub use tls::Session;
 
 /// What a session runs over: a byte stream both ways, whose reads and
 /// writes can each be given a deadline. A TCP connection, a Unix socket,
 /// or one connection on a serial line ([`mux::Channel`]).
+#[cfg(not(target_family = "wasm"))]
 pub trait Stream: io::Read + io::Write + Send {
     /// As [`TcpStream::set_read_timeout`]: a read that waits this long
     /// fails with [`io::ErrorKind::WouldBlock`] or
@@ -130,6 +146,7 @@ pub trait Stream: io::Read + io::Write + Send {
     fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()>;
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Stream for TcpStream {
     fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         TcpStream::set_read_timeout(self, t)
@@ -145,6 +162,7 @@ impl Stream for TcpStream {
 }
 
 /// A stream chosen at run time (TCP or a Unix socket, say).
+#[cfg(not(target_family = "wasm"))]
 impl<S: Stream + ?Sized> Stream for Box<S> {
     fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         (**self).set_read_timeout(t)
@@ -176,11 +194,13 @@ impl Stream for UnixStream {
 
 /// A handshake's socket: each read waits only for what is left until the
 /// deadline, if there is one, and fails at it.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct ByDeadline<'a> {
     pub tcp: &'a mut dyn Stream,
     pub deadline: Option<Instant>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Read for ByDeadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(d) = self.deadline {
@@ -194,6 +214,7 @@ impl Read for ByDeadline<'_> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Write for ByDeadline<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.tcp.write(buf)
@@ -204,6 +225,7 @@ impl Write for ByDeadline<'_> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Session {
     /// A Chumby's side: a session with the neochumbyd holding
     /// `server_key`, or [`io::ErrorKind::PermissionDenied`] if the one

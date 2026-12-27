@@ -3,11 +3,11 @@
 //! functions. Rust's std works as it is beside it (stdout is the app's
 //! terminal in text mode; time, sleeping and random numbers through WASI);
 //! this is what std has no word for: the screen, touches, the
-//! accelerometer and the session.
+//! accelerometer, the session and, for a frontend, its app's service.
 //!
-//! Each needs its word in the app's `access`, as the runner checks before
-//! the app runs: an app that calls [`fb`] without `fb` is refused, not
-//! trapped later.
+//! Each needs its word in the app's `access` (or [`service`], `frontend` in
+//! its manifest), as the runner checks before the app runs: an app that
+//! calls [`fb`] without `fb` is refused, not trapped later.
 //!
 //! On anything but wasm32 the functions do nothing and report nothing, so
 //! an app's own code can be built and tested on the host.
@@ -156,5 +156,80 @@ pub fn open(app: &str) -> bool {
     {
         let _ = app;
         false
+    }
+}
+
+/// For a frontend: the service of the app it shows (`frontend = "airplay"`
+/// in its manifest), as `neochumby::service::connect` gives a native one.
+///
+/// The runner connects before the app starts, once, if the owner approved
+/// the frontend (`frontend_<app>=<frontend>` in the Chumby's settings), and
+/// can't again: an app that finds the service closed after it has heard
+/// from it can ask the session to open it anew ([`open`], naming the app
+/// it's for). Not approved, or off wasm, it's closed from the start.
+pub mod service {
+    use std::io;
+
+    /// The connection. Neither reads nor writes wait: they fail with
+    /// [`io::ErrorKind::WouldBlock`] when nothing has come, or there's no
+    /// room. A read gives 0 once the service has closed.
+    #[derive(Debug, Default)]
+    pub struct Service(());
+
+    /// What [`wait`] found: each has something to read, or has closed.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Ready {
+        /// The app's terminal, in text mode.
+        pub stdin: bool,
+        pub service: bool,
+    }
+
+    /// The app's connection to the service.
+    pub fn connection() -> Service {
+        Service(())
+    }
+
+    /// Waits for stdin or the service, up to `timeout_ms` (forever if
+    /// negative). A service that a read or a write has found closed isn't
+    /// waited for.
+    pub fn wait(timeout_ms: i32) -> Ready {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let r = super::sys::service_poll(timeout_ms);
+            Ready { stdin: r & 1 != 0, service: r & 2 != 0 }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            super::sleep_ms(timeout_ms.max(0) as u32);
+            Ready::default()
+        }
+    }
+
+    impl io::Read for Service {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            #[cfg(target_arch = "wasm32")]
+            return usize::try_from(super::sys::service_recv(buf)).map_err(|_| io::ErrorKind::WouldBlock.into());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = buf;
+                Ok(0)
+            }
+        }
+    }
+
+    impl io::Write for Service {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            #[cfg(target_arch = "wasm32")]
+            return usize::try_from(super::sys::service_send(buf)).map_err(|_| io::ErrorKind::WouldBlock.into());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = buf;
+                Ok(0)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
