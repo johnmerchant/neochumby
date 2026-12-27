@@ -19,7 +19,7 @@
 //!
 //! Apps clear the screen as they exit, before the session knows they're going,
 //! so while an app runs the session keeps a copy of its screen, [`KEEP`] old at
-//! most, passing over a blank one. As the app leaves, that goes into the
+//! most, passing over a blank one (but for a cursor). As the app leaves, that goes into the
 //! overlay and the window comes on, opaque, so the screen holds still while
 //! the next app starts and draws underneath, unseen. Once its screen has settled
 //! (it changed, then held still for two looks, or [`SETTLE`] passed), the
@@ -84,6 +84,8 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 /// How old the kept copy of the screen may be. Reading it costs a read of
 /// uncached memory, on the session's loop.
 const KEEP: Duration = Duration::from_millis(250);
+/// The most pixels a text cursor has: a cell of the largest font, 16x32.
+const CURSOR: usize = 16 * 32;
 /// The only depth the overlay has.
 const DEPTH: &str = "16";
 /// What's read in at once from a program: more than a frame and its record.
@@ -254,7 +256,7 @@ impl Transitions {
     }
 
     /// Called often while an app runs: keeps a copy of the screen, every
-    /// [`KEEP`], unless it's blank (an app clearing it as it exits).
+    /// [`KEEP`], unless it's [`blank`] (an app clearing it as it exits).
     pub fn keep_screen(&mut self) {
         if self.kept_at.is_some_and(|at| at.elapsed() < KEEP) {
             return;
@@ -267,9 +269,7 @@ impl Transitions {
         if fb.read_exact_at(&mut self.spare, 0).is_err() {
             return;
         }
-        let mut px = self.spare.as_chunks::<2>().0.iter();
-        let first = px.next();
-        if px.any(|p| Some(p) != first) {
+        if !blank(&self.spare) {
             std::mem::swap(&mut self.kept, &mut self.spare);
             if self.spare.len() != FRAME {
                 self.spare = vec![0; FRAME];
@@ -278,14 +278,16 @@ impl Transitions {
     }
 
     /// Holds the screen as it is, as `from` leaves; None, and the screen as
-    /// it was, if it can't.
-    pub fn cover(&self, from: &str) -> Option<Covered> {
+    /// it was, if it can't. The kept copy is `from`'s: the next app starts
+    /// with none, so it's never shown as another's.
+    pub fn cover(&mut self, from: &str) -> Option<Covered> {
+        let kept = std::mem::take(&mut self.kept);
         let cover = || -> io::Result<Covered> {
             self.screens.check_depth()?;
             let fb = File::open(&self.screens.fb)?;
             // As it is now, the next app's changes are looked for against.
             let now = read_screen(&fb)?;
-            let px = if self.kept.len() == FRAME { self.kept.clone() } else { now.clone() };
+            let px = if kept.len() == FRAME { kept } else { now.clone() };
             let mut window = Window::open(&self.screens)?;
             let mut map = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
             for (o, p) in map.as_u16_mut().iter_mut().zip(px.as_chunks::<2>().0) {
@@ -309,6 +311,14 @@ impl Transitions {
     fn effect(&self) -> Option<String> {
         self.effect.clone().or_else(|| conf::get(conf::CONF, "transition_effect")).filter(|v| conf::valid_value(v))
     }
+}
+
+/// Whether a screen is one colour but for a terminal's cursor at most: what an
+/// app leaves behind as it exits, or a text one's terminal before it draws.
+fn blank(px: &[u8]) -> bool {
+    let px = px.as_chunks::<2>().0;
+    let Some(ground) = px.last() else { return true };
+    px.iter().filter(|p| *p != ground).nth(CURSOR).is_none()
 }
 
 fn read_screen(f: &File) -> io::Result<Vec<u8>> {
@@ -369,7 +379,11 @@ impl Covered {
             }
             self.screens.check_depth()?;
             self.window.set(&Setting::COVER)?;
-            let px = read_screen(&self.fb)?;
+            let mut px = read_screen(&self.fb)?;
+            // Cleared, with nothing drawn yet: as if it hadn't changed.
+            if settle.changed.is_none() && blank(&px) {
+                px.copy_from_slice(&self.now);
+            }
             match settle.look(px, started.elapsed()) {
                 Look::Wait => {}
                 Look::Nothing => {
@@ -694,6 +708,11 @@ mod tests {
         }
     }
 
+    /// A screen with something on it.
+    fn drawn(c: u8) -> Vec<u8> {
+        [vec![c; FRAME / 2], vec![c + 1; FRAME / 2]].concat()
+    }
+
     /// The window's setting: the fake file's first line.
     fn window(s: &Screens) -> String {
         std::fs::read_to_string(&s.window).unwrap().lines().next().unwrap().to_string()
@@ -702,11 +721,11 @@ mod tests {
     /// Covers, the next app draws, and it plays until the program is done.
     fn play(dir: &Path, s: &Screens, script: &str) {
         let a = app(dir, script);
-        let t = Transitions::new(&a, dir, s.clone(), None).expect("an overlay");
+        let mut t = Transitions::new(&a, dir, s.clone(), None).expect("an overlay");
         let covered = t.cover("home").expect("covered");
         assert!(window(s).starts_with("on=1 alpha=255 key_on=0"), "{}", window(s));
         assert_eq!(std::fs::read(dir.join("fb1")).unwrap(), vec![0x11; FRAME], "the screen, held");
-        std::fs::write(&s.fb, vec![0x44; FRAME]).unwrap();
+        std::fs::write(&s.fb, drawn(0x44)).unwrap();
         let playing = covered.play(&t, "doom");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !playing.done.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -732,10 +751,32 @@ printf 'A\100' > "{d}/done"
             d = dir.display()
         );
         play(&dir, &s, &script);
-        assert_eq!(std::fs::read(dir.join("in")).unwrap(), [vec![0x11; FRAME], vec![0x44; FRAME]].concat());
-        assert_eq!(std::fs::read(dir.join("fb1")).unwrap(), vec![0x44; FRAME], "the last frame");
+        assert_eq!(std::fs::read(dir.join("in")).unwrap(), [vec![0x11; FRAME], drawn(0x44)].concat());
+        assert_eq!(std::fs::read(dir.join("fb1")).unwrap(), drawn(0x44), "the last frame");
         assert!(dir.join("done").exists());
         assert_eq!(window(&s), "on=0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cleared_screen_is_not_the_next_apps() {
+        let dir = scratch("cleared");
+        let s = screens(&dir);
+        let a = app(&dir, "cat > in\n");
+        let mut t = Transitions::new(&a, &dir, s.clone(), None).unwrap();
+        let covered = t.cover("home").unwrap();
+        let mut cleared = vec![0; FRAME];
+        cleared[..16].fill(0xff);
+        std::fs::write(&s.fb, &cleared).unwrap();
+        let playing = covered.play(&t, "clock");
+        neochumby::sleep_ms(400);
+        assert!(!dir.join("in").exists(), "played into a cleared screen");
+        std::fs::write(&s.fb, drawn(0x44)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !playing.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            neochumby::sleep_ms(20);
+        }
+        assert_eq!(std::fs::read(dir.join("in")).unwrap()[FRAME..], drawn(0x44));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -777,9 +818,9 @@ printf 'A\100' > "{d}/done"
         let dir = scratch("hangs");
         let s = screens(&dir);
         let a = app(&dir, "exec sleep 30\n");
-        let t = Transitions::new(&a, &dir, s.clone(), None).unwrap();
+        let mut t = Transitions::new(&a, &dir, s.clone(), None).unwrap();
         let covered = t.cover("home").unwrap();
-        std::fs::write(&s.fb, vec![0x44; FRAME]).unwrap();
+        std::fs::write(&s.fb, drawn(0x44)).unwrap();
         let start = Instant::now();
         let playing = covered.play(&t, "doom");
         neochumby::sleep_ms(300);
@@ -794,7 +835,7 @@ printf 'A\100' > "{d}/done"
         let dir = scratch("depth");
         let s = screens(&dir);
         let a = app(&dir, "touch ran\n");
-        let t = Transitions::new(&a, &dir, s.clone(), None).unwrap();
+        let mut t = Transitions::new(&a, &dir, s.clone(), None).unwrap();
         // As one app leaves, at another depth: not covered at all.
         std::fs::write(&s.depth, "8\n").unwrap();
         assert!(t.cover("home").is_none());
@@ -803,7 +844,7 @@ printf 'A\100' > "{d}/done"
         std::fs::write(&s.depth, "16\n").unwrap();
         let covered = t.cover("home").unwrap();
         std::fs::write(&s.depth, "8\n").unwrap();
-        std::fs::write(&s.fb, vec![0x44; FRAME]).unwrap();
+        std::fs::write(&s.fb, drawn(0x44)).unwrap();
         let playing = covered.play(&t, "doom");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !playing.done.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -822,17 +863,24 @@ printf 'A\100' > "{d}/done"
         let a = app(&dir, "cat >/dev/null\n");
         let mut t = Transitions::new(&a, &dir, s.clone(), None).unwrap();
         // An app's screen, and then it clears it as it exits.
-        let mut drawn = vec![0x11; FRAME];
-        drawn[100] = 0x22;
+        let drawn = drawn(0x11);
         std::fs::write(&s.fb, &drawn).unwrap();
         t.keep_screen();
         t.kept_at = None;
-        std::fs::write(&s.fb, vec![0; FRAME]).unwrap();
+        // A text app's terminal is left with a cursor, top left.
+        let mut cleared = vec![0; FRAME];
+        cleared[..16].fill(0xff);
+        std::fs::write(&s.fb, &cleared).unwrap();
         t.keep_screen();
         let covered = t.cover("clock").unwrap();
         assert_eq!(std::fs::read(&s.overlay).unwrap(), drawn, "what it had drawn is held");
-        assert_eq!(covered.now, vec![0; FRAME], "the next app is looked for against the blank");
+        assert_eq!(covered.now, cleared, "the next app is looked for against the blank");
         drop(covered);
+        // The next app drew nothing: the one before's isn't shown as its.
+        t.kept_at = None;
+        t.keep_screen();
+        drop(t.cover("doom").unwrap());
+        assert_eq!(std::fs::read(&s.overlay).unwrap(), cleared);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

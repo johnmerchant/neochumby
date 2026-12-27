@@ -330,7 +330,7 @@ impl<'a, D: Device> Session<'a, D> {
                 }
             };
             // The screen as `last` left it, held until `app` has drawn.
-            let covered = last.zip(self.transitions.as_ref()).and_then(|(l, t)| t.cover(&l.name));
+            let covered = last.zip(self.transitions.as_mut()).and_then(|(l, t)| t.cover(&l.name));
             if let Some(gap) = self.last_open.and_then(|t| self.timing.min_gap.checked_sub(t.elapsed())) {
                 neochumby::sleep_ms(gap.as_millis() as u32);
             }
