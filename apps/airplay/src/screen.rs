@@ -396,7 +396,7 @@ fn draw_cover(g: &mut Grid, cover: &Cover, r: Rect) {
         }
         return;
     }
-    let (cw, ch) = (cover.width as u32, cover.height as u32);
+    let (cw, ch) = (u32::from(cover.width()), u32::from(cover.height()));
     // Fit the picture's shape in the cells, centred.
     let (w, h) = if cw * r.h as u32 * 2 >= ch * r.w as u32 {
         (r.w as u32, ((ch * r.w as u32) / (cw * 2)).max(1).min(r.h as u32))
@@ -829,7 +829,7 @@ mod tests {
                 px.extend_from_slice(&(if x < 2 { 0xf800u16 } else { 0x001f }).to_le_bytes());
             }
         }
-        np.apply(ToFrontend::Cover(Cover { width: 4, height: 4, rgb565: px }), Instant::now());
+        np.apply(ToFrontend::Cover(Cover::new(4, 4, px).unwrap()), Instant::now());
         let l = layout(53, 20);
         let g = draw(&np, Instant::now(), &l, true);
         assert_eq!(g.get(1, 2).bg, Color::Index(196));

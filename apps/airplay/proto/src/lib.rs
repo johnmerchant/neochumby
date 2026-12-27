@@ -30,9 +30,9 @@
 //!
 //! [`VERSION`] is what the service says it speaks, first, in
 //! [`frontend::ToFrontend::Hello`]. Messages change only by new variants
-//! added at the end of an enum, and a frame that doesn't decode is
-//! skipped ([`Reader`]), so an older frontend keeps working with a newer
-//! service, without what's new. A message's fields never change: what
+//! added at the end of an enum, and a frame that doesn't decode is handed
+//! over as [`Received::Unknown`] ([`Reader`]), to be passed over, so an older
+//! frontend keeps working with a newer service, without what's new. A message's fields never change: what
 //! would change one is a new variant. This crate's own semver follows the
 //! same rule.
 
@@ -72,20 +72,57 @@ impl Track {
 }
 
 /// Cover art, scaled by the receiver to fit [`COVER_SIDE`] square, as the
-/// Chumby's ARM926 shouldn't decode JPEGs. 0 by 0 is none.
+/// Chumby's ARM926 shouldn't decode JPEGs. The default, 0 by 0, is none. It
+/// always holds as many pixels as it says: one that doesn't, doesn't decode.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WireCover")]
 pub struct Cover {
-    pub width: u16,
-    pub height: u16,
+    width: u16,
+    height: u16,
     /// RGB565, little-endian, a row at a time: `width * height * 2` bytes.
     #[serde(with = "serde_bytes")]
-    pub rgb565: Vec<u8>,
+    rgb565: Vec<u8>,
+}
+
+/// A [`Cover`] as it comes, not yet checked.
+#[derive(Deserialize)]
+struct WireCover {
+    width: u16,
+    height: u16,
+    #[serde(with = "serde_bytes")]
+    rgb565: Vec<u8>,
+}
+
+impl TryFrom<WireCover> for Cover {
+    type Error = &'static str;
+    fn try_from(c: WireCover) -> Result<Cover, &'static str> {
+        match (c.width, c.height, c.rgb565.is_empty()) {
+            (0, 0, true) => Ok(Cover::default()),
+            (w, h, _) => Cover::new(w, h, c.rgb565).ok_or("not a cover: its size and its pixels differ"),
+        }
+    }
 }
 
 impl Cover {
+    /// A picture: None unless each side is 1 to [`COVER_SIDE`] and `rgb565`
+    /// is `width * height * 2` bytes (RGB565, little-endian, a row at a time).
+    pub fn new(width: u16, height: u16, rgb565: Vec<u8>) -> Option<Cover> {
+        let side = 1..=COVER_SIDE;
+        let whole = rgb565.len() == usize::from(width) * usize::from(height) * 2;
+        (side.contains(&width) && side.contains(&height) && whole).then_some(Cover { width, height, rgb565 })
+    }
+
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
     /// There is no picture.
     pub fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0 || self.rgb565.len() < self.width as usize * self.height as usize * 2
+        self.rgb565.is_empty()
     }
 
     /// The pixel at (`x`, `y`), RGB565; black outside the picture.
@@ -261,7 +298,8 @@ pub mod frontend {
 pub fn frame<T: Serialize>(m: &T) -> io::Result<Vec<u8>> {
     let b = encode(m)?;
     let mut f = Vec::with_capacity(4 + b.len());
-    f.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    let len = u32::try_from(b.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too long"))?;
+    f.extend_from_slice(&len.to_be_bytes());
     f.extend_from_slice(&b);
     Ok(f)
 }
@@ -269,6 +307,15 @@ pub fn frame<T: Serialize>(m: &T) -> io::Result<Vec<u8>> {
 /// Writes one message as a frame.
 pub fn send<T: Serialize>(w: &mut impl Write, m: &T) -> io::Result<()> {
     frame::write(w, &encode(m)?)
+}
+
+/// What [`Reader`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Received<T> {
+    Message(T),
+    /// A whole frame that isn't a `T` this build knows: a newer end's, to be
+    /// passed over (see the crate's docs).
+    Unknown,
 }
 
 /// Messages as they come off a stream, which may hand them over in pieces
@@ -279,16 +326,13 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// The next message; None at the end of the stream. A frame that
-    /// doesn't decode as a `T` (a newer end's) is skipped. A stream that
+    /// The next message; None at the end of the stream. A stream that
     /// doesn't wait fails with [`io::ErrorKind::WouldBlock`] when a whole
     /// frame hasn't come, keeping what has for the next call.
-    pub fn next<T: DeserializeOwned>(&mut self, r: &mut impl Read) -> io::Result<Option<T>> {
+    pub fn next<T: DeserializeOwned>(&mut self, r: &mut impl Read) -> io::Result<Option<Received<T>>> {
         loop {
-            while let Some(f) = self.take()? {
-                if let Ok(m) = decode(&f) {
-                    return Ok(Some(m));
-                }
+            if let Some(f) = self.take()? {
+                return Ok(Some(decode(&f).map_or(Received::Unknown, Received::Message)));
             }
             let mut chunk = [0u8; 8192];
             match r.read(&mut chunk) {
@@ -351,7 +395,8 @@ mod tests {
         let mut got = Vec::new();
         loop {
             match reader.next::<ToFrontend>(&mut r) {
-                Ok(Some(m)) => got.push(m),
+                Ok(Some(Received::Message(m))) => got.push(m),
+                Ok(Some(Received::Unknown)) => panic!("not decoded"),
                 Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => panic!("{e}"),
@@ -361,13 +406,16 @@ mod tests {
     }
 
     #[test]
-    fn what_doesnt_decode_is_skipped() {
+    fn what_doesnt_decode_is_unknown_and_the_next_still_comes() {
         let mut wire = Vec::new();
         // A newer service's message: a variant this build doesn't have.
         frame::write(&mut wire, &[200, 1]).unwrap();
         send(&mut wire, &ToService::Control(Control::Next)).unwrap();
         let mut reader = Reader::default();
-        assert_eq!(reader.next::<ToService>(&mut &wire[..]).unwrap(), Some(ToService::Control(Control::Next)));
+        let mut r = &wire[..];
+        assert_eq!(reader.next::<ToService>(&mut r).unwrap(), Some(Received::Unknown));
+        let next = Received::Message(ToService::Control(Control::Next));
+        assert_eq!(reader.next::<ToService>(&mut r).unwrap(), Some(next));
         assert_eq!(reader.next::<ToService>(&mut &wire[..0]).unwrap(), None);
     }
 
@@ -387,7 +435,7 @@ mod tests {
     #[test]
     fn the_largest_cover_and_audio_fit_a_frame() {
         let side = COVER_SIDE as usize;
-        let c = Cover { width: COVER_SIDE, height: COVER_SIDE, rgb565: vec![0xff; side * side * 2] };
+        let c = Cover::new(COVER_SIDE, COVER_SIDE, vec![0xff; side * side * 2]).unwrap();
         assert!(frame(&ToFrontend::Cover(c.clone())).is_ok());
         assert!(encode(&ToChumby::Cover(c)).is_ok());
         assert!(encode(&ToChumby::Audio(vec![0; MAX_AUDIO])).is_ok());
@@ -396,12 +444,26 @@ mod tests {
     #[test]
     fn cover_pixels() {
         // Red, then white, in a 2 by 1 picture.
-        let c = Cover { width: 2, height: 1, rgb565: vec![0x00, 0xf8, 0xff, 0xff] };
+        let c = Cover::new(2, 1, vec![0x00, 0xf8, 0xff, 0xff]).unwrap();
         assert_eq!(c.rgb(0, 0), [255, 0, 0]);
         assert_eq!(c.rgb(1, 0), [255, 255, 255]);
         assert_eq!(c.pixel(2, 0), 0);
         assert!(!c.is_empty());
-        assert!(Cover { width: 2, height: 2, rgb565: vec![0; 4] }.is_empty());
+        assert!(Cover::default().is_empty());
+    }
+
+    #[test]
+    fn a_cover_holds_the_pixels_it_says() {
+        let c = Cover::new(2, 1, vec![1, 2, 3, 4]).unwrap();
+        let b = encode(&ToFrontend::Cover(c.clone())).unwrap();
+        assert_eq!(b, [4, 2, 1, 4, 1, 2, 3, 4]);
+        assert_eq!(decode::<ToFrontend>(&b).unwrap(), ToFrontend::Cover(c));
+        assert_eq!(decode::<ToFrontend>(&[4, 0, 0, 0]).unwrap(), ToFrontend::Cover(Cover::default()));
+        // Too few pixels, too many, a side of 0, and one of 129.
+        for bad in [&[4, 2, 1, 2, 1, 2][..], &[4, 1, 1, 4, 1, 2, 3, 4], &[4, 0, 1, 0], &[4, 0x81, 1, 1, 2, 0, 0]] {
+            assert!(decode::<ToFrontend>(bad).is_err(), "{bad:?}");
+        }
+        assert!(Cover::new(COVER_SIDE + 1, 1, vec![0; (usize::from(COVER_SIDE) + 1) * 2]).is_none());
     }
 
     #[test]

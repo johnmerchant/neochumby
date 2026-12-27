@@ -162,13 +162,13 @@ impl Tracker {
             }
             (b"ssnc", b"PICT") => {
                 let cover = art::thumbnail(&i.data, COVER_SIDE).unwrap_or_default();
-                if cover.width == 0 && !i.data.is_empty() {
+                if cover.is_empty() && !i.data.is_empty() {
                     eprintln!(
                         "neochumby-airplay companion: cover art that isn't a JPEG or PNG ({} bytes)",
                         i.data.len()
                     );
                 }
-                self.covered = cover.width > 0;
+                self.covered = !cover.is_empty();
                 self.cover_at = Some(now);
                 out.push(ToChumby::Cover(cover));
             }
@@ -362,7 +362,7 @@ mod tests {
     fn covers(frames: &[ToChumby]) -> Vec<(u16, u16)> {
         frames
             .iter()
-            .filter_map(|f| if let ToChumby::Cover(c) = f { Some((c.width, c.height)) } else { None })
+            .filter_map(|f| if let ToChumby::Cover(c) = f { Some((c.width(), c.height())) } else { None })
             .collect()
     }
 

@@ -18,7 +18,7 @@ pub fn thumbnail(pict: &[u8], side: u16) -> Option<Cover> {
     let (tw, th) = if w >= h { (side, (h * side / w).max(1)) } else { ((w * side / h).max(1), side) };
     let small = image::imageops::resize(&img, tw, th, FilterType::Triangle);
     let rgb565 = small.pixels().flat_map(|p| rgb565(p.0).to_le_bytes()).collect();
-    Some(Cover { width: tw as u16, height: th as u16, rgb565 })
+    Cover::new(u16::try_from(tw).ok()?, u16::try_from(th).ok()?, rgb565)
 }
 
 /// The companion only runs on neochumbyd's host; built for the Chumby (as
@@ -58,8 +58,7 @@ mod tests {
     fn png_and_jpeg_come_out_the_box_size() {
         for format in [ImageFormat::Png, ImageFormat::Jpeg] {
             let c = thumbnail(&encoded(&halves(600, 600), format), 128).unwrap();
-            assert_eq!((c.width, c.height), (128, 128));
-            assert_eq!(c.rgb565.len(), 128 * 128 * 2);
+            assert_eq!((c.width(), c.height()), (128, 128));
             // Red on the left, blue on the right (JPEG only near enough).
             let px = |x: u16, y: u16| c.pixel(x, y);
             let (r, b) = (px(10, 64) >> 11, px(118, 64) & 0x1f);
@@ -71,9 +70,9 @@ mod tests {
     #[test]
     fn the_shape_is_kept() {
         let c = thumbnail(&encoded(&halves(400, 100), ImageFormat::Png), 128).unwrap();
-        assert_eq!((c.width, c.height), (128, 32));
+        assert_eq!((c.width(), c.height()), (128, 32));
         let c = thumbnail(&encoded(&halves(10, 2000), ImageFormat::Png), 128).unwrap();
-        assert_eq!((c.width, c.height), (1, 128));
+        assert_eq!((c.width(), c.height()), (1, 128));
     }
 
     #[test]
