@@ -37,7 +37,7 @@ is Linux 7 (`dist/`).
 | `crates/neochumby/third_party/iTerm2-Color-Schemes` | [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (3d8a6a1, a submodule that only `tools/tree` checks out): most of the tree's `colors`, from its `ghostty/` themes | MIT, for the collection; each theme's copyright is its author's, as its README credits them |
 | `crates/neochumby/third_party/themes` | Schemes from their own repositories, over iTerm2-Color-Schemes' copies of them: [Catppuccin](https://github.com/catppuccin/ghostty) (b0b03cc: Frappé, Latte, Macchiato, Mocha), [Dracula](https://github.com/dracula/ghostty) (b0e6459), [Rosé Pine](https://github.com/rose-pine/ghostty) (d8b4ec0: and Dawn, Moon) and [Tokyo Night](https://github.com/folke/tokyonight.nvim) (cdc07ac: Day, Moon, Night, Storm), their Ghostty themes as they are; each one's `SOURCE` has its repository, commit and files | MIT (Catppuccin, Dracula, Rosé Pine) and Apache-2.0 (Tokyo Night), each `LICENSE` beside it |
 | `crates/neochumby-softfloat` | libgcc's hand-written ARM soft float, which the library links into every app: float maths about twice as fast as the generic routines | GPL-3.0 with the GCC Runtime Library Exception |
-| `crates/neochumby-proto` | How a Chumby and neochumbyd talk: TLS 1.3 with pinned keys and a post-quantum key exchange, over TCP or a serial line | MIT |
+| `crates/neochumby-proto` | How a Chumby and neochumbyd talk: TLS 1.3 with pinned keys, post-quantum, over TCP or a serial line | MIT |
 | `crates/neochumby-sync` | The rounds that keep a copy of a Chumby's tree on its stick, both ends, and the checks the boot hook relies on. The receiver, `neochumby-sync`, is a binary of `crates/neochumby` | MIT |
 | `crates/neochumby-guest` | The wasm runner's host API for apps built as WebAssembly: the screen, touches, the accelerometer, time and the session, as safe functions | MIT |
 | `crates/neochumby-wasm` | `neochumby-wasm`, the runner for apps built as WebAssembly: WAMR in the app's jail, a host API that grants only what its manifest lists, and seccomp and Landlock where the kernel has them | MIT |
@@ -388,6 +388,27 @@ stick gives.
 `tools/deploy HOST [APP ...]` installs the tree and neochumbyd in the server's
 state directory (`/var/lib/neochumbyd`), leaving game data alone.
 
+On Debian or Ubuntu (amd64 or arm64), apt does the same from each dated release:
+
+```sh
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://johnmerchant.github.io/neochumby/apt/key.gpg | sudo tee /etc/apt/keyrings/neochumby.asc > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/neochumby.asc] https://johnmerchant.github.io/neochumby/apt stable main" |
+  sudo tee /etc/apt/sources.list.d/neochumby.list
+sudo apt update && sudo apt install neochumbyd
+```
+
+(The source starts with the first release after its signing key is set up. Until
+then, take the `.deb` from [the release](https://github.com/johnmerchant/neochumby/releases)
+and `sudo apt install ./neochumbyd_VERSION_ARCH.deb`.)
+
+It runs neochumbyd under systemd at once, with the unit below (more options in
+`/etc/default/neochumbyd`), and fills the tree: the apps, and the stable kernel
+and dist image. **An upgrade reaches your Chumbys by itself:** each syncs within
+the minute and boots a new kernel at its next reboot. Removing or purging the
+package leaves the state directory, with the server's key and pairings. Sticks
+are still made from a checkout, with `tools/stick`.
+
 **A sandbox for apps' programs.** neochumbyd runs no companion or server
 program without one, and it says at start which sandbox they get and
 what that leaves open. Either of two is enough, and both may apply at
@@ -422,7 +443,8 @@ nothing where there is a sandbox, and is refused as root, where they would
 run as root.
 
 Under systemd, a unit along these lines keeps a root neochumbyd to the
-four capabilities it keeps (not yet run by us on a systemd host):
+four capabilities it keeps (the package's, `tools/deb.d/neochumbyd.service`,
+which CI runs):
 
 ```ini
 [Service]

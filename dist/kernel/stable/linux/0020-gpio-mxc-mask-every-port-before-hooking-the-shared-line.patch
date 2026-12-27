@@ -1,0 +1,66 @@
+Description: gpio: mxc: mask every port before hooking the i.MX21's shared line
+ The i.MX21's six GPIO ports share one interrupt. The first port probed
+ hooks it, having masked only its own port's interrupts, and the handler
+ looks only at the ports probed so far. An interrupt left unmasked and
+ pending on another port, by whatever ran before Linux, then has nothing to
+ quiet it, and the boot hangs there, before the console.
+ .
+ The Chumby Classic's stock kernel leaves the pen's enabled (PE19), so
+ handing over to this one with the screen touched does that. The sideload
+ module masks the ports before it jumps; this makes the kernel safe without
+ it.
+ .
+ Mask and clear every port once, before the first one hooks the line.
+Author: John Merchant <john@johnmerchant.dev>
+Upstream-Status: Inappropriate [AI generated code]
+Signed-off-by: John Merchant <john@johnmerchant.dev>
+---
+--- a/drivers/gpio/gpio-mxc.c
++++ b/drivers/gpio/gpio-mxc.c
+@@ -26,6 +26,7 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/gpio/generic.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
+ #include <linux/bug.h>
+ 
+ #define IMX_SCU_WAKEUP_OFF		0
+@@ -416,6 +417,28 @@
+ 	}
+ }
+ 
++/*
++ * MX2's ports share one interrupt, which is hooked when the first of them is
++ * probed. A port that isn't probed yet isn't on mxc_gpio_ports, so nothing
++ * would quiet an interrupt it has pending, unmasked by whatever ran before
++ * Linux: it would fire for ever. So all of them are masked and cleared first.
++ * They share the first port's clock, which is on.
++ */
++static void mxc_gpio_mask_shared(const struct mxc_gpio_hwdata *hwdata)
++{
++	struct device_node *np;
++	void __iomem *base;
++
++	for_each_compatible_node(np, NULL, "fsl,imx21-gpio") {
++		base = of_iomap(np, 0);
++		if (!base)
++			continue;
++		writel(0, base + hwdata->imr_reg);
++		writel(~0, base + hwdata->isr_reg);
++		iounmap(base);
++	}
++}
++
+ static int mxc_gpio_probe(struct platform_device *pdev)
+ {
+ 	struct gpio_generic_chip_config config = { };
+@@ -474,6 +497,9 @@
+ 		 */
+ 		port->irq_high = 0;
+ 		port->mx_irq_handler = mx2_gpio_irq_handler;
++		/* Once: later, the other ports' interrupts may be in use. */
++		if (list_empty(&mxc_gpio_ports))
++			mxc_gpio_mask_shared(port->hwdata);
+ 	} else
+ 		port->mx_irq_handler = mx3_gpio_irq_handler;
+ 

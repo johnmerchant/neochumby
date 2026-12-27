@@ -14,8 +14,8 @@
 #   NEOCHUMBY_EMU_DEVICE=NAME dev/e2e TREE NEOCHUMBYD OUT
 #       a real Chumby, paired and set dev=on
 #
-# E2E_SCENARIOS, a space-separated list of boot, smoke, transitions, link,
-# pairing, powercut, stock and airplay, runs only those; by default, all.
+# E2E_SCENARIOS, a space-separated list of boot, touched, smoke, transitions,
+# link, pairing, powercut, stock and airplay, runs only those; by default, all.
 #
 # TREE from tools/tree, with doom and neochumby-sync, and for the stock
 # firmware's scenario its sideload files (`tools/tree OUT --sideload DIR doom`);
@@ -109,13 +109,14 @@ run() {
 }
 
 wanted() {
-  case " ${E2E_SCENARIOS:-boot smoke transitions link pairing powercut stock airplay} " in
+  case " ${E2E_SCENARIOS:-boot touched smoke transitions link pairing powercut stock airplay} " in
   *" $1 "*) return 0 ;;
   esac
   return 1
 }
 
 ! wanted boot || run boot "$dev/emulate-boot" "$tree" "$out/boot"
+! wanted touched || run touched "$dev/emulate-touched" "$tree" "$out/touched"
 ! wanted smoke || run smoke "$dev/emulate-smoke" "$tree" "$out/smoke"
 ! wanted transitions || run transitions "$dev/emulate-transitions" "$tree" "$out/transitions"
 ! wanted link || run link "$dev/emulate-link" "$tree" "$neochumbyd" "$out/link"

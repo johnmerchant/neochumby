@@ -41,7 +41,7 @@ older release, whose hash is in `patches/linux-headers/`.
 
 | Track | What it follows | Downloaded as |
 | --- | --- | --- |
-| `stable` | the newest of kernel.org's releases with moniker `stable` (7.3.1) | kernel.org's tarball, `linux-VERSION.tar.xz` |
+| `stable` | the newest of kernel.org's releases with moniker `stable` (7.3.11) | kernel.org's tarball, `linux-VERSION.tar.xz` |
 | `mainline` | kernel.org's `mainline`: Linus's newest tag, a release (7.3) or an -rc (7.4-rc3) | Buildroot's archive of the git tag, `linux-vVERSION-git4.tar.gz` |
 
 Each track is pinned to one exact version, in one place:
