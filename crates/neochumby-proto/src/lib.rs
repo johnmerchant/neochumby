@@ -8,7 +8,7 @@
 //! published to start an SDK for it.
 //!
 //! Each side has a static key, its [`Identity`], and presents its public
-//! half in the handshake: TLS with raw public keys (RFC 7250, Ed25519), no
+//! half in the handshake: TLS with raw public keys (RFC 7250; Ed25519 and ML-DSA-65 together), no
 //! certificates. Each side checks the other's key before the connection
 //! carries anything: the Chumby against the server key on its stick
 //! ([`Session::connect`]), neochumbyd against the keys registered with it
@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 pub mod catalog;
 pub mod channel;
 pub mod dev;
+mod identity;
 mod msg;
 pub mod mux;
 pub mod pq;
@@ -106,7 +107,8 @@ pub mod frame {
 
 mod tls;
 
-pub use tls::{Identity, Session};
+pub use identity::Identity;
+pub use tls::Session;
 
 /// What a session runs over: a byte stream both ways, whose reads and
 /// writes can each be given a deadline. A TCP connection, a Unix socket,
@@ -252,7 +254,7 @@ pub const API_PORT: u16 = 7340;
 /// The most a [`Msg`] may take, encoded: what one Noise message carries.
 pub const MAX_MSG: usize = 65535 - 16;
 
-/// A public key, 32 bytes either way (Ed25519 or X25519).
+/// What names an [`Identity`]'s public key: its SHA-256.
 pub type PublicKey = [u8; 32];
 
 fn invalid(what: impl ToString) -> io::Error {
