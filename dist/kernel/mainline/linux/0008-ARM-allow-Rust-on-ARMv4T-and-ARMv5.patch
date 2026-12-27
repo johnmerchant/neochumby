@@ -17,8 +17,8 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 ---
 --- a/arch/arm/Kconfig
 +++ b/arch/arm/Kconfig
-@@ -138,7 +138,7 @@
- 	select MMU_GATHER_RCU_TABLE_FREE if SMP && ARM_LPAE
+@@ -136,7 +136,7 @@
+ 	select HAVE_POSIX_CPU_TIMERS_TASK_WORK
  	select HAVE_REGS_AND_STACK_ACCESS_API
  	select HAVE_RSEQ
 -	select HAVE_RUST if CPU_LITTLE_ENDIAN && CPU_32v7 && !KASAN
