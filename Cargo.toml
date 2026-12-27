@@ -64,7 +64,7 @@ neochumby-airplay-proto = { path = "apps/airplay/proto" }
 # What an app and its companion send each other (neochumby_proto::channel).
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 
 # No unsafe code outside neochumby-sys (and the games, FFI to C engines):
 # see neochumby-sys and CONTRIBUTING.md. Deny, not forbid, so that those

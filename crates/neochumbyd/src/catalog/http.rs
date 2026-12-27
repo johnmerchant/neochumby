@@ -19,6 +19,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ureq::tls::{TlsConfig, TlsProvider};
+
 use super::sigstore::Trust;
 
 /// The User-Agent every request sends.
@@ -135,11 +137,16 @@ impl Http {
 
     /// A client for `sources`, sending `github_token` to GitHub.
     pub fn with_token(sources: Sources, github_token: Option<String>) -> Http {
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(neochumby_proto::pq::https_provider())
+            .build();
         let mut config = ureq::Agent::config_builder()
             .user_agent(USER_AGENT)
             .timeout_global(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
             .max_redirects(5)
+            .tls_config(tls)
             .https_only(sources.local.is_none());
         if sources.local.is_some() {
             // A test's own server, never through a proxy in the environment.

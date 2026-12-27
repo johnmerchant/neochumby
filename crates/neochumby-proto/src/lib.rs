@@ -1,8 +1,7 @@
 //! How a Chumby and its neochumbyd talk: TLS 1.3, over TCP or, on an
 //! emulated Chumby, over a serial line shared by several connections
-//! ([`mux`]); the session is the same either way ([`Stream`]). (The untested
-//! `noise` feature swaps in Noise_XX for both ends at build time; nothing
-//! is negotiated.)
+//! ([`mux`]); the session is the same either way ([`Stream`]). Its
+//! key exchange is post-quantum ([`pq`]).
 //!
 //! **Experimental and unstable**: any release may break anything. Built
 //! for [neochumby](https://github.com/johnmerchant/neochumby), and
@@ -52,6 +51,7 @@ pub mod channel;
 pub mod dev;
 mod msg;
 pub mod mux;
+pub mod pq;
 pub mod server;
 pub mod settings;
 pub mod version;
@@ -104,14 +104,9 @@ pub mod frame {
     }
 }
 
-#[cfg(feature = "noise")]
-#[path = "noise.rs"]
-mod backend;
-#[cfg(not(feature = "noise"))]
-#[path = "tls.rs"]
-mod backend;
+mod tls;
 
-pub use backend::{Identity, Session};
+pub use tls::{Identity, Session};
 
 /// What a session runs over: a byte stream both ways, whose reads and
 /// writes can each be given a deadline. A TCP connection, a Unix socket,
