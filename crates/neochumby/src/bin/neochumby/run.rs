@@ -1214,7 +1214,7 @@ mod tests {
                 ("quiet", "", "ask 'speaker 90'; sleep 0.3; ask 'open loud'"),
                 // Unmuted at one volume, then another; its going, without
                 // `speaker off`, puts the speaker back.
-                ("loud", "access=screen,speaker\n", "ask 'speaker 40'; sleep 0.3; ask 'speaker 70'; sleep 0.3"),
+                ("loud", "access=fb,speaker\n", "ask 'speaker 40'; sleep 0.3; ask 'speaker 70'; sleep 0.3"),
             ],
         );
         let fake = Fake::default();
