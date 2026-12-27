@@ -142,8 +142,12 @@ fn memory_is_capped() {
 
 #[test]
 fn a_catalog_app_never_gets_system_terminal_root_or_network() {
-    for w in ["system", "terminal", "logs", "root", "network"] {
-        let o = run(&app(&format!("catalog-{w}"), &format!("source=catalog\naccess={w}\n"), HELLO));
+    for w in ["system", "terminal", "logs", "storage", "root", "network"] {
+        let o = run(&app(
+            &format!("catalog-{w}"),
+            &format!("source=catalog\ncrate=neochumby-hostile@1.0.0\naccess={w}\n"),
+            HELLO,
+        ));
         assert_eq!(o.status.code(), Some(2), "{w}");
         assert!(stderr(&o).contains(&format!("never granted \"{w}\"")), "{w}: {}", stderr(&o));
     }
@@ -193,7 +197,7 @@ fn the_runner_locks_itself_down_before_the_module_runs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_catalog_app_runs_only_under_seccomp_unless_trusted() {
-    let dir = app("catalog", "source=catalog\n", HELLO);
+    let dir = app("catalog", "source=catalog\ncrate=neochumby-hostile@1.0.0\n", HELLO);
     let o = run(&dir);
     if stderr(&o).contains("neither seccomp nor Landlock") {
         // A kernel without them: refused, unless trusted.

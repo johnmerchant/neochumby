@@ -20,10 +20,11 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use neochumby_proto::catalog::{Krate, Release, Version};
 use serde::{Deserialize, Serialize};
 
 use super::http::{Http, JSON_LIMIT};
-use super::install::{KEYWORD, PREFIX};
+use super::install::{KEYWORD, Spec};
 
 /// The cache's file in the state directory.
 pub const FILE: &str = "catalog.json";
@@ -44,15 +45,12 @@ pub struct Catalog {
 }
 
 /// One catalog app, as crates.io and GitHub describe it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Listing {
-    /// The crate: `neochumby-<app>`.
-    pub name: String,
-    /// Its directory in the tree once installed.
-    pub app: String,
+    pub name: Krate,
     /// The newest stable version (else the newest): what `neochumbyd
     /// install crate:NAME@VERSION` would be told to name.
-    pub version: String,
+    pub version: Version,
     pub description: String,
     pub repository: Option<String>,
     pub downloads: u64,
@@ -64,8 +62,8 @@ pub struct Listing {
 
 impl Listing {
     /// What to install it with.
-    pub fn spec(&self) -> String {
-        format!("crate:{}@{}", self.name, self.version)
+    pub fn spec(&self) -> Spec {
+        Spec(Release { krate: self.name.clone(), version: self.version.clone() })
     }
 }
 
@@ -142,16 +140,14 @@ pub fn discover(http: &Http, before: &Catalog) -> Result<Catalog, String> {
 
 /// A crate from crates.io's search, if it is a catalog app's.
 fn listing(c: &serde_json::Value) -> Option<Listing> {
-    let name = c["name"].as_str()?;
-    let app = name.strip_prefix(PREFIX).filter(|a| neochumby_proto::valid_name(a) && !a.contains('_'))?;
+    let name = c["name"].as_str()?.parse().ok()?;
     if c["yanked"].as_bool() == Some(true) {
         return None;
     }
     let version = c["max_stable_version"].as_str().or(c["max_version"].as_str())?;
     Some(Listing {
-        name: name.into(),
-        app: app.into(),
-        version: version.into(),
+        name,
+        version: version.parse().ok()?,
         description: c["description"].as_str().unwrap_or_default().trim().into(),
         repository: c["repository"].as_str().map(str::to_string),
         downloads: c["downloads"].as_u64().unwrap_or(0),

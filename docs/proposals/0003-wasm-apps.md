@@ -220,7 +220,8 @@ author who publishes a good app and later an update that asks for more.
   root. That is why **untrusted catalog apps are 5+ only**: on 2.6.16 wasm
   runs our own apps, and apps the owner explicitly marks trusted
   (`neochumbyd set NAME trusted=APP,...`).
-- `root`, `system` and `terminal` are never granted to a catalog app.
+- `root`, `system`, `terminal`, `logs` and `storage` are never granted to a
+  catalog app, and it is never another app's `frontend`.
   `network` on the Chumby is refused by default: a catalog app's network
   belongs to its companion, on the server, where it is granted host by host.
 
@@ -368,7 +369,7 @@ compile there. GET APPS on the Chumby itself needs neochumbyd.
 | `wasm = "<bin>"` | the crate | this repository's and an owner's own: build `<bin>` for `wasm32-wasip1` and run it under the runner, instead of `exec` |
 | `network = ["host", ...]` | the crate | the companion's hosts (catalog apps) |
 | `wasm=<file>.wasm`, `aot=<file>.aot`, `aot-key=...` | the tree's manifest | written by tools/tree and neochumbyd |
-| `source=catalog` | the tree's manifest | written by the installer only; such an app is refused on 2.6.16 unless trusted |
+| `source=catalog`, `crate=NAME@VERSION` | the tree's manifest | written by the installer only, both or neither; such an app is refused on 2.6.16 unless trusted |
 
 The schema lives in one place, `neochumby_proto::manifest`, which
 `neochumby-manifest`, neochumbyd, the session and the runner share.

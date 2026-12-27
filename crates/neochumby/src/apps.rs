@@ -132,12 +132,12 @@ pub fn load(dir: &Path) -> io::Result<App> {
         button: m.button,
         player: m.player,
         transition: file(m.transition),
-        access: if m.catalog { m.access.for_catalog() } else { m.access },
+        access: if m.catalog.is_some() { m.access.for_catalog() } else { m.access },
         font: m.font,
         tap: m.tap,
         frontend: m.frontend,
         wasm,
-        catalog: m.catalog,
+        catalog: m.catalog.is_some(),
     })
 }
 

@@ -250,8 +250,8 @@ neochumbyd delivered.
   bounds checks on. wamrc runs in a scratch directory with time, CPU and
   memory limits, and no network where the kernel lets a user make a
   network namespace. It refuses the access words `root`, `system`,
-  `terminal`, `logs` and `network`: a catalog app's network belongs to its
-  companion, host by host. Before anything is written it shows the owner
+  `terminal`, `logs`, `storage` and `network`: a catalog app's network belongs
+  to its companion, host by host. Before anything is written it shows the owner
   what the app asks for, and the owner approves exactly that, access words
   and hosts.
 - **Installs, removals and the update setting are the owner's,** through

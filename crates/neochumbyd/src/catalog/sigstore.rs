@@ -34,8 +34,11 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use neochumby_proto::Sha256;
 use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
 use serde_json::Value;
+
+use super::install::digest;
 
 /// Sigstore's public-good trusted root.
 const PUBLIC_GOOD: &str = include_str!("sigstore-trusted-root.json");
@@ -107,8 +110,8 @@ pub struct Expect<'a> {
     /// The crate's repository on GitHub.
     pub owner: &'a str,
     pub repo: &'a str,
-    /// The `.wasm`'s sha256, in hex.
-    pub sha256: &'a str,
+    /// The `.wasm`'s.
+    pub sha256: Sha256,
 }
 
 /// A verified attestation.
@@ -245,7 +248,7 @@ pub fn verify(trust: &Trust, bundle: &Value, expect: &Expect) -> Result<Verified
         .as_array()
         .into_iter()
         .flatten()
-        .any(|s| s["digest"]["sha256"].as_str().is_some_and(|d| d.eq_ignore_ascii_case(expect.sha256)));
+        .any(|s| s["digest"]["sha256"].as_str().and_then(digest) == Some(expect.sha256));
     if !ours {
         return Err("it is for other files than this .wasm".into());
     }
@@ -449,8 +452,7 @@ fn rfc3339(s: &str) -> Result<u64, String> {
 }
 
 fn sha256(b: &[u8]) -> Vec<u8> {
-    use sha2::Digest;
-    sha2::Sha256::digest(b).to_vec()
+    Sha256::of(b).as_bytes().to_vec()
 }
 
 fn hex(b: &[u8]) -> String {

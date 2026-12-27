@@ -23,9 +23,12 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use neochumby_proto::Name;
+use neochumby_proto::catalog::Version;
+
 use super::discover;
 use super::http::Http;
-use super::install::{self, Spec, prepare};
+use super::install::{self, prepare};
 use super::wamrc::Wamrc;
 
 /// The log, in the state directory.
@@ -73,8 +76,8 @@ pub fn set_auto_updates(state: &Path, on: bool) -> std::io::Result<()> {
 
 /// Whether version `new` comes after `have` (semver; either unreadable:
 /// no).
-pub fn newer(new: &str, have: &str) -> bool {
-    match (semver::Version::parse(new), semver::Version::parse(have)) {
+pub fn newer(new: &Version, have: &Version) -> bool {
+    match (semver::Version::parse(new.as_str()), semver::Version::parse(have.as_str())) {
         (Ok(n), Ok(h)) => n > h,
         _ => false,
     }
@@ -84,11 +87,11 @@ pub fn newer(new: &str, have: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Updated, from the version it had.
-    Updated { app: String, from: String, to: String },
+    Updated { app: Name, from: Version, to: Version },
     /// Left for the owner: it asks for more.
-    Held { app: String, to: String },
+    Held { app: Name, to: Version },
     /// It couldn't be: the reason is logged.
-    Failed { app: String, to: String },
+    Failed { app: Name, to: Version },
 }
 
 /// Updates each catalog app in `tree` that the cache lists in a newer
@@ -101,16 +104,16 @@ pub fn auto_update(http: &Http, state: &Path, tree: &Path, wamrc: Option<&Wamrc>
     }
     let Some(cache) = discover::load(state).ok().flatten() else { return out };
     for (app, have) in install::catalog_apps(tree) {
-        let Some((krate, version)) = have.krate.rsplit_once('@') else { continue };
-        let Some(l) = cache.apps.iter().find(|l| l.name == krate) else { continue };
-        if !newer(&l.version, version) {
+        let version = have.release.version;
+        let Some(l) = cache.apps.iter().find(|l| l.name == have.release.krate) else { continue };
+        if !newer(&l.version, &version) {
             continue;
         }
-        let Ok(spec) = Spec::parse(&l.spec()) else { continue };
-        if spec.app != app {
+        let spec = l.spec();
+        if *spec.app() != app {
             continue;
         }
-        let held = state.join(HELD).join(format!("{}@{}", spec.name, spec.version));
+        let held = state.join(HELD).join(spec.0.to_string());
         if held.exists() {
             continue;
         }
@@ -126,7 +129,7 @@ pub fn auto_update(http: &Http, state: &Path, tree: &Path, wamrc: Option<&Wamrc>
                     state,
                     &format!(
                         "apps/{app}: {spec} asks for more than {version} had ({}): left for the owner to approve, `{}` or GET APPS",
-                        [access, hosts].concat().join(", "),
+                        install::listed(access, &hosts).join(", "),
                         plan.command()
                     ),
                 );
@@ -139,7 +142,7 @@ pub fn auto_update(http: &Http, state: &Path, tree: &Path, wamrc: Option<&Wamrc>
                         state,
                         &format!("apps/{app}: updated from {version} to {to} by itself (it asks for nothing new)"),
                     );
-                    out.push(Outcome::Updated { app, from: version.into(), to });
+                    out.push(Outcome::Updated { app, from: version, to });
                 }
                 Err(e) => {
                     log(state, &format!("apps/{app}: not updated to {to}: {e}"));

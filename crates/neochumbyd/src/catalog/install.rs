@@ -31,75 +31,62 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use neochumby_proto::valid_name;
+use neochumby_proto::catalog::{Krate, Release};
+use neochumby_proto::manifest::{Access, Aot, Color, Companion, FILE as MANIFEST, Needs, Word};
+use neochumby_proto::{Manifest, Name, Sha256};
 
 use super::http::{Http, JSON_LIMIT};
 use super::sigstore::{self, Expect, Verified};
 use super::wamrc::Wamrc;
 use super::{is_bytecode, sha256};
 
-/// What a catalog crate's name starts with: `neochumby-<app>`.
-pub const PREFIX: &str = "neochumby-";
 /// The keyword every catalog crate carries.
 pub const KEYWORD: &str = "neochumby-app";
-/// The access words a catalog app may be granted.
-pub const ALLOWED: &[&str] = &["fb", "touch", "speaker", "accel"];
-/// The words it never is (neochumby_wasm::grant::NEVER_FOR_CATALOG).
-pub const REFUSED: &[&str] = &["root", "system", "terminal", "logs", "network"];
 /// The largest `.crate` taken (crates.io's own limit is 10 MB).
 pub const CRATE_LIMIT: u64 = 16 << 20;
 /// The largest `.wasm` taken.
 pub const WASM_LIMIT: u64 = 32 << 20;
 /// The most a `.crate` may unpack to.
 const UNPACKED_LIMIT: u64 = 256 << 20;
+/// What an installed app's files are called, in its directory.
+pub const APP_WASM: &str = "app.wasm";
+pub const APP_AOT: &str = "app.aot";
+const COMPANION_WASM: &str = "companion.wasm";
 
-/// A pinned catalog app: `crate:NAME@VERSION`.
+/// A pinned catalog app: `crate:NAME@VERSION`, as `neochumbyd install`
+/// takes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Spec {
-    /// The crate, `neochumby-<app>`.
-    pub name: String,
-    pub version: String,
-    /// Its directory in the tree's apps/.
-    pub app: String,
+pub struct Spec(pub Release);
+
+impl std::ops::Deref for Spec {
+    type Target = Release;
+    fn deref(&self) -> &Release {
+        &self.0
+    }
 }
 
 impl Spec {
     /// `crate:NAME@VERSION`; the version is required.
     pub fn parse(s: &str) -> Result<Spec, String> {
         let rest = s.strip_prefix("crate:").ok_or_else(|| format!("{s}: a catalog app is named crate:NAME@VERSION"))?;
-        let (name, version) = rest
-            .split_once('@')
-            .ok_or_else(|| format!("{s}: which version? crate:{rest}@VERSION (none is chosen for you)"))?;
-        let app = name.strip_prefix(PREFIX).unwrap_or_default();
-        if !valid_name(app) || app.contains('_') {
-            return Err(format!("{name}: a catalog app's crate is {PREFIX}<name>, its name a-z, 0-9 and -"));
+        if !rest.contains('@') {
+            return Err(format!("{s}: which version? crate:{rest}@VERSION (none is chosen for you)"));
         }
-        let ok_version = !version.is_empty()
-            && version.len() <= 64
-            && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-            && version.starts_with(|c: char| c.is_ascii_digit());
-        if !ok_version {
-            return Err(format!("{version}: not a version"));
-        }
-        Ok(Spec { name: name.into(), version: version.into(), app: app.into() })
+        rest.parse().map(Spec)
     }
 
     /// Its file's path in the sparse index (after its root): `1/a`, `2/ab`,
     /// `3/a/abc`, or `ab/cd/abcd...`.
+    /// The last, as every catalog crate's name is longer than three.
     pub fn index_path(&self) -> String {
-        let n = self.name.to_ascii_lowercase();
-        match n.len() {
-            1 => format!("1/{n}"),
-            2 => format!("2/{n}"),
-            3 => format!("3/{}/{n}", &n[..1]),
-            _ => format!("{}/{}/{n}", &n[..2], &n[2..4]),
-        }
+        let n = self.krate.to_string();
+        format!("{}/{}/{n}", &n[..2], &n[2..4])
     }
 }
 
 impl std::fmt::Display for Spec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "crate:{}@{}", self.name, self.version)
+        write!(f, "crate:{}", self.0)
     }
 }
 
@@ -107,19 +94,18 @@ impl std::fmt::Display for Spec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Module {
     pub url: String,
-    pub sha256: String,
+    pub sha256: Sha256,
 }
 
 /// What a catalog crate's Cargo.toml says of its app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
     pub title: String,
-    pub color: Option<String>,
-    /// Its access words, each once, in its order.
-    pub access: Vec<String>,
-    /// Whether it needs neochumbyd: `required` (always, with a companion)
-    /// or `optional`.
-    pub neochumbyd: String,
+    pub color: Option<Color>,
+    /// Its access words: only ones a catalog app may have.
+    pub access: Access,
+    /// Whether it needs neochumbyd: always, with a companion.
+    pub needs: Needs,
     /// Its companion's hosts.
     pub network: Vec<String>,
     pub repository: String,
@@ -133,7 +119,7 @@ impl Meta {
         let t: toml::Table = toml::from_str(cargo_toml).map_err(|e| format!("its Cargo.toml: {e}"))?;
         let pkg = t.get("package").and_then(|p| p.as_table()).ok_or("its Cargo.toml has no [package]")?;
         let s = |k: &str| pkg.get(k).and_then(|v| v.as_str());
-        if s("name") != Some(&spec.name) || s("version") != Some(&spec.version) {
+        if s("name") != Some(&spec.krate.to_string()) || s("version") != Some(spec.version.as_str()) {
             return Err(format!("its Cargo.toml is for another crate or version than {spec}"));
         }
         let keywords = pkg.get("keywords").and_then(|k| k.as_array());
@@ -179,23 +165,24 @@ impl Meta {
         if title.chars().count() > 32 {
             return Err("its title is longer than 32 characters".into());
         }
-        let color = text("color")?;
-        if color.as_ref().is_some_and(|c| c.len() != 6 || !c.bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err("its color isn't six hex digits (336699)".into());
-        }
-        let access = words("access")?;
-        for w in &access {
-            if REFUSED.contains(&w.as_str()) {
-                let why = if w == "network" {
+        let color = text("color")?
+            .map(|c| c.parse::<Color>())
+            .transpose()
+            .map_err(|_| "its color isn't six hex digits (336699)")?;
+        let mut access = Access::NONE;
+        for w in words("access")? {
+            let w: Word = w
+                .parse()
+                .map_err(|_| format!("it asks for \"{w}\", which isn't an access word a catalog app may have"))?;
+            if w.never_for_catalog() {
+                let why = if w == Word::Network {
                     "; a catalog app's network is its companion's, host by host (network = [...])"
                 } else {
                     ""
                 };
                 return Err(format!("it asks for \"{w}\", which a catalog app is never granted{why}"));
             }
-            if !ALLOWED.contains(&w.as_str()) {
-                return Err(format!("it asks for \"{w}\", which isn't an access word a catalog app may have"));
-            }
+            access = access.with(w);
         }
         let network = words("network")?;
         if let Some(h) = network.iter().find(|h| !valid_host(h)) {
@@ -215,26 +202,50 @@ impl Meta {
             if !value_ok(url) {
                 return Err(format!("its wasm.{k} isn't a URL: {url}"));
             }
-            if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("its wasm.{k}'s sha256 isn't 64 hex digits"));
-            }
-            Ok(Some(Module { url: url.into(), sha256: sum.to_ascii_lowercase() }))
+            let sha256 = digest(sum).ok_or(format!("its wasm.{k}'s sha256 isn't 64 hex digits"))?;
+            Ok(Some(Module { url: url.into(), sha256 }))
         };
         let app = module("app")?.ok_or("its wasm table has no app")?;
         let companion = module("companion")?;
 
-        let neochumbyd =
-            text("neochumbyd")?.unwrap_or_else(|| if companion.is_some() { "required" } else { "optional" }.into());
-        match neochumbyd.as_str() {
-            "required" => {}
-            "optional" if companion.is_none() => {}
-            "optional" => return Err("it has a companion, so neochumbyd = \"required\"".into()),
-            n => return Err(format!("its neochumbyd is {n}: required or optional")),
+        let needs = match text("neochumbyd")? {
+            None if companion.is_some() => Needs::Required,
+            None => Needs::Optional,
+            Some(n) => n.parse().map_err(|_| format!("its neochumbyd is {n}: required or optional"))?,
+        };
+        if companion.is_some() && needs != Needs::Required {
+            return Err("it has a companion, so neochumbyd = \"required\"".into());
         }
         if !network.is_empty() && companion.is_none() {
             return Err("it names network hosts but has no companion to use them".into());
         }
-        Ok(Meta { title, color, access, neochumbyd, network, repository: repository.into(), app, companion })
+        let meta = Meta { title, color, access, needs, network, repository: repository.into(), app, companion };
+        // What it gets must be a manifest, by the rules of every app's.
+        let m = meta.manifest(spec, None);
+        match Manifest::parse(&m.to_string()) {
+            Ok(read) if read == m => m.check(spec.app().as_str())?,
+            Ok(_) => return Err("its manifest wouldn't say what its Cargo.toml does".into()),
+            Err(e) => return Err(format!("its {e}")),
+        }
+        Ok(meta)
+    }
+
+    /// The tree manifest it gets, as `release`, with its compiled code if
+    /// it has any.
+    pub fn manifest(&self, release: &Release, aot: Option<Aot>) -> Manifest {
+        let file = |n: &str| n.parse().expect("a file's name");
+        Manifest {
+            title: Some(self.title.clone()),
+            wasm: Some(file(APP_WASM)),
+            aot,
+            color: self.color,
+            companion: self.companion.as_ref().map(|_| Companion::File(file(COMPANION_WASM))),
+            network: self.network.clone(),
+            needs: self.needs,
+            access: self.access,
+            catalog: Some(release.clone()),
+            ..Manifest::default()
+        }
     }
 
     /// GitHub's owner and repository, if the repository is on GitHub.
@@ -246,6 +257,11 @@ impl Meta {
         let ok = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
         (ok(owner) && ok(repo)).then(|| (owner.to_string(), repo.to_string()))
     }
+}
+
+/// A SHA-256 as someone else wrote it: in either case.
+pub fn digest(hex: &str) -> Option<Sha256> {
+    hex.to_ascii_lowercase().parse().ok()
 }
 
 /// Whether any key at or below `t` is `aot`.
@@ -277,52 +293,42 @@ fn valid_host(h: &str) -> bool {
 }
 
 /// What an installed catalog app's manifest says, for an update.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Installed {
-    /// `crate=` (`neochumby-weather@1.2.0`).
-    pub krate: String,
-    pub access: Vec<String>,
+    pub release: Release,
+    pub access: Access,
     pub network: Vec<String>,
-}
-
-/// A manifest's key=value lines.
-fn fields(manifest: &str) -> Vec<(&str, &str)> {
-    manifest.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect()
-}
-
-fn list(v: Option<&str>) -> Vec<String> {
-    v.unwrap_or_default().split(',').map(str::trim).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
 /// The catalog app `apps/<app>/` in `tree`: None if there is nothing
 /// there, an error if there is something that isn't a catalog app.
-pub fn installed(tree: &Path, app: &str) -> Result<Option<Installed>, String> {
-    let dir = tree.join("apps").join(app);
+pub fn installed(tree: &Path, app: &Name) -> Result<Option<Installed>, String> {
+    let dir = tree.join("apps").join(app.as_str());
     if !dir.exists() {
         return Ok(None);
     }
-    let m = std::fs::read_to_string(dir.join("manifest")).unwrap_or_default();
-    let f = fields(&m);
-    let get = |k: &str| f.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
-    if get("source") != Some("catalog") {
-        return Err(format!("apps/{app} is in the tree and isn't a catalog app: left as it is"));
+    let m = match Manifest::read(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Manifest::default(),
+        Err(e) => {
+            return Err(format!("apps/{app} is in the tree, and its manifest can't be read ({e}): left as it is"));
+        }
+    };
+    match m.catalog {
+        Some(release) => Ok(Some(Installed { release, access: m.access, network: m.network })),
+        None => Err(format!("apps/{app} is in the tree and isn't a catalog app: left as it is")),
     }
-    Ok(Some(Installed {
-        krate: get("crate").unwrap_or_default().into(),
-        access: list(get("access")),
-        network: list(get("network")),
-    }))
 }
 
 /// The catalog apps in `tree`, by directory, in order.
-pub fn catalog_apps(tree: &Path) -> Vec<(String, Installed)> {
-    let mut out: Vec<(String, Installed)> = std::fs::read_dir(tree.join("apps"))
+pub fn catalog_apps(tree: &Path) -> Vec<(Name, Installed)> {
+    let mut out: Vec<(Name, Installed)> = std::fs::read_dir(tree.join("apps"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let app = e.file_name().to_string_lossy().into_owned();
-            let i = valid_name(&app).then(|| installed(tree, &app).ok().flatten()).flatten()?;
+            let app: Name = e.file_name().to_str()?.parse().ok()?;
+            let i = installed(tree, &app).ok().flatten()?;
             Some((app, i))
         })
         .collect();
@@ -360,7 +366,7 @@ pub struct Approval {
 /// Fetches and checks `spec`, for `tree`: everything but the owner's
 /// approval and the writing. Nothing is written.
 pub fn prepare(http: &Http, spec: &Spec, tree: &Path, wamrc: Option<Wamrc>) -> Result<Plan, String> {
-    let previous = installed(tree, &spec.app)?;
+    let previous = installed(tree, spec.app())?;
     let cargo_toml = crate_toml(http, spec)?;
     let meta = Meta::parse(&cargo_toml, spec).map_err(|e| format!("{spec}: {e}"))?;
     can_run(&meta).map_err(|e| format!("{spec}: {e}"))?;
@@ -404,13 +410,13 @@ pub fn can_run(meta: &Meta) -> Result<(), String> {
 
 /// Its owners on crates.io (their logins), if crates.io says.
 pub fn owners(http: &Http, spec: &Spec) -> Option<Vec<String>> {
-    let v = http.get_json(&format!("{}/v1/crates/{}/owners", http.sources.crates_api, spec.name)).ok()?;
+    let v = http.get_json(&format!("{}/v1/crates/{}/owners", http.sources.crates_api, spec.krate)).ok()?;
     Some(v["users"].as_array().into_iter().flatten().filter_map(|u| u["login"].as_str().map(str::to_string)).collect())
 }
 
 /// Its downloads, all and recent, if crates.io says.
 pub fn downloads(http: &Http, spec: &Spec) -> Option<(u64, u64)> {
-    let v = http.get_json(&format!("{}/v1/crates/{}", http.sources.crates_api, spec.name)).ok()?;
+    let v = http.get_json(&format!("{}/v1/crates/{}", http.sources.crates_api, spec.krate)).ok()?;
     Some((v["crate"]["downloads"].as_u64()?, v["crate"]["recent_downloads"].as_u64().unwrap_or(0)))
 }
 
@@ -455,7 +461,7 @@ fn module_attestation(http: &Http, meta: &Meta, what: &str, m: &Module) -> Resul
     }
     let v: serde_json::Value =
         serde_json::from_slice(&r.body).map_err(|e| Unsigned::NoAnswer(format!("GitHub's answer: {e}")))?;
-    let expect = Expect { owner: &owner, repo: &repo, sha256: &m.sha256 };
+    let expect = Expect { owner: &owner, repo: &repo, sha256: m.sha256 };
     let mut why = none();
     for a in v["attestations"].as_array().into_iter().flatten().take(16) {
         match sigstore::verify(&http.trust, &a["bundle"], &expect) {
@@ -477,18 +483,20 @@ pub fn crate_toml(http: &Http, spec: &Spec) -> Result<String, String> {
     let entry = String::from_utf8_lossy(&index)
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v["vers"].as_str() == Some(&spec.version) && v["name"].as_str() == Some(&spec.name))
+        .find(|v| {
+            v["vers"].as_str() == Some(spec.version.as_str())
+                && v["name"].as_str().is_some_and(|n| n.parse::<Krate>().as_ref() == Ok(&spec.krate))
+        })
         .ok_or_else(|| format!("{spec}: no such version in crates.io's index"))?;
     if entry["yanked"].as_bool() == Some(true) {
         return Err(format!("{spec}: that version is yanked"));
     }
-    let cksum =
-        entry["cksum"].as_str().filter(|c| c.len() == 64).ok_or_else(|| format!("{spec}: no checksum in the index"))?;
+    let cksum = entry["cksum"].as_str().and_then(digest).ok_or_else(|| format!("{spec}: no checksum in the index"))?;
 
     // The crate, checked against it, and its Cargo.toml.
-    let crate_url = format!("{}/{n}/{n}-{v}.crate", src.static_crates, n = spec.name, v = spec.version);
+    let crate_url = format!("{}/{n}/{n}-{v}.crate", src.static_crates, n = spec.krate, v = spec.version);
     let krate = http.get_ok(&crate_url, CRATE_LIMIT)?;
-    if !sha256(&krate).eq_ignore_ascii_case(cksum) {
+    if sha256(&krate) != cksum {
         return Err(format!("{spec}: the .crate isn't the one crates.io's index records: refused"));
     }
     unpack_cargo_toml(&krate, spec)
@@ -497,7 +505,7 @@ pub fn crate_toml(http: &Http, spec: &Spec) -> Result<String, String> {
 /// The Cargo.toml in a `.crate` (`NAME-VERSION/Cargo.toml`), refusing one
 /// that ships an `.aot`.
 fn unpack_cargo_toml(krate: &[u8], spec: &Spec) -> Result<String, String> {
-    let want = format!("{}-{}/Cargo.toml", spec.name, spec.version);
+    let want = format!("{}-{}/Cargo.toml", spec.krate, spec.version);
     let gz = flate2::read::GzDecoder::new(krate).take(UNPACKED_LIMIT);
     let mut tar = tar::Archive::new(gz);
     let mut found = None;
@@ -530,15 +538,17 @@ pub fn words(w: &[String]) -> String {
 impl Plan {
     /// The access words and hosts it asks for that the installed version
     /// wasn't granted: all of them for a new install.
-    pub fn new_asks(&self) -> (Vec<String>, Vec<String>) {
-        let had = self.previous.clone().unwrap_or_default();
-        let new = |asks: &[String], had: &[String]| asks.iter().filter(|w| !had.contains(w)).cloned().collect();
-        (new(&self.meta.access, &had.access), new(&self.meta.network, &had.network))
+    pub fn new_asks(&self) -> (Access, Vec<String>) {
+        let (access, network) = (self.meta.access, &self.meta.network);
+        match &self.previous {
+            None => (access, network.clone()),
+            Some(had) => new_asks((access, network), had),
+        }
     }
 
     /// What it asks for: its access words, then its companion's hosts.
     pub fn asks(&self) -> Vec<String> {
-        [self.meta.access.clone(), self.meta.network.clone()].concat()
+        listed(self.meta.access, &self.meta.network)
     }
 
     /// The command that installs it without asking.
@@ -549,7 +559,7 @@ impl Plan {
     /// What the owner is shown before anything is written.
     pub fn summary(&self) -> String {
         let m = &self.meta;
-        let mut s = format!("{}  {} {}\n", m.title, self.spec.name, self.spec.version);
+        let mut s = format!("{}  {} {}\n", m.title, self.spec.krate, self.spec.version);
         let publisher = match &self.owners {
             Some(o) if !o.is_empty() => o.join(", "),
             Some(_) => "no one listed".into(),
@@ -565,11 +575,16 @@ impl Plan {
             self.attestation.workflow
         );
         let none = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
-        s += &format!("  access        {}\n", none(&m.access));
+        s += &format!("  access        {}\n", none(&listed(m.access, &[])));
         if m.companion.is_some() {
             s += &format!("  companion     yes, on this server; network: {}\n", none(&m.network));
         }
-        s += &format!("  neochumbyd    {}\n", m.neochumbyd);
+        let needs = match m.needs {
+            Needs::Nothing => "never",
+            Needs::Optional => "optional",
+            Needs::Required => "required",
+        };
+        s += &format!("  neochumbyd    {needs}\n");
         s += &match &self.wamrc {
             Some(w) => format!("  runs          compiled (wamrc, WAMR {})\n", w.id),
             None => {
@@ -578,14 +593,11 @@ impl Plan {
         };
         if let Some(p) = &self.previous {
             let (access, hosts) = self.new_asks();
-            s += &format!(
-                "  updates       {} (installed now)\n",
-                if p.krate.is_empty() { "an unknown version" } else { &p.krate }
-            );
+            s += &format!("  updates       {} (installed now)\n", p.release);
             if access.is_empty() && hosts.is_empty() {
                 s += "                it asks for nothing more\n";
             } else {
-                s += &format!("                it asks for more: {}\n", [access, hosts].concat().join(", "));
+                s += &format!("                it asks for more: {}\n", listed(access, &hosts).join(", "));
             }
         }
         s
@@ -620,34 +632,6 @@ impl Plan {
         Ok(())
     }
 
-    /// The tree manifest it gets.
-    pub fn manifest(&self, aot: Option<(&str, &str)>) -> String {
-        let m = &self.meta;
-        let mut lines = vec![format!("title={}", m.title)];
-        if let Some(c) = &m.color {
-            lines.push(format!("color={c}"));
-        }
-        lines.push("wasm=app.wasm".into());
-        if let Some((key, sum)) = aot {
-            lines.push("aot=app.aot".into());
-            lines.push(format!("aot-key={key}"));
-            lines.push(format!("aot-sha256={sum}"));
-        }
-        if !m.access.is_empty() {
-            lines.push(format!("access={}", m.access.join(",")));
-        }
-        lines.push(format!("neochumbyd={}", m.neochumbyd));
-        if self.companion.is_some() {
-            lines.push("companion=companion.wasm".into());
-        }
-        if !m.network.is_empty() {
-            lines.push(format!("network={}", m.network.join(",")));
-        }
-        lines.push("source=catalog".into());
-        lines.push(format!("crate={}@{}", self.spec.name, self.spec.version));
-        lines.iter().map(|l| format!("{l}\n")).collect()
-    }
-
     /// Compiles it, if there is a wamrc (in `scratch`), and puts it in
     /// `tree` as apps/<app>/, in place of the version there: the
     /// directory. A wamrc that fails leaves it to the interpreter, with a
@@ -667,24 +651,24 @@ impl Plan {
         });
         let apps = tree.join("apps");
         std::fs::create_dir_all(&apps).map_err(|e| format!("{}: {e}", apps.display()))?;
-        let dest = apps.join(&self.spec.app);
-        let tmp = apps.join(format!(".{}.new-{}-{}", self.spec.app, std::process::id(), super::unique()));
+        let app = self.spec.app();
+        let dest = apps.join(app.as_str());
+        let tmp = apps.join(format!(".{app}.new-{}-{}", std::process::id(), super::unique()));
         let io = |e: std::io::Error| format!("{}: {e}", tmp.display());
         let r = (|| {
             std::fs::create_dir(&tmp).map_err(io)?;
-            std::fs::write(tmp.join("app.wasm"), &self.wasm).map_err(io)?;
+            std::fs::write(tmp.join(APP_WASM), &self.wasm).map_err(io)?;
             if let Some(c) = &self.companion {
-                std::fs::write(tmp.join("companion.wasm"), c).map_err(io)?;
+                std::fs::write(tmp.join(COMPANION_WASM), c).map_err(io)?;
             }
-            let aot_lines = match &aot {
+            let aot = match &aot {
                 Some((bytes, key)) => {
-                    std::fs::write(tmp.join("app.aot"), bytes).map_err(io)?;
-                    Some((key.clone(), sha256(bytes)))
+                    std::fs::write(tmp.join(APP_AOT), bytes).map_err(io)?;
+                    Some(compiled(key.clone(), bytes))
                 }
                 None => None,
             };
-            let manifest = self.manifest(aot_lines.as_ref().map(|(k, s)| (k.as_str(), s.as_str())));
-            std::fs::write(tmp.join("manifest"), manifest).map_err(io)?;
+            std::fs::write(tmp.join(MANIFEST), self.meta.manifest(&self.spec, aot).to_string()).map_err(io)?;
             replace_dir(&tmp, &dest)
         })();
         if r.is_err() {
@@ -692,6 +676,22 @@ impl Plan {
         }
         r.map(|()| dest)
     }
+}
+
+/// What a manifest says of [`APP_AOT`], whose contents are `bytes`.
+pub fn compiled(key: String, bytes: &[u8]) -> Aot {
+    Aot { file: APP_AOT.parse().expect("a file's name"), key, sha256: sha256(bytes) }
+}
+
+/// What of `asks` (access words and hosts) `had` wasn't granted.
+pub fn new_asks(asks: (Access, &[String]), had: &Installed) -> (Access, Vec<String>) {
+    let hosts = asks.1.iter().filter(|h| !had.network.contains(h)).cloned().collect();
+    (asks.0.without(had.access), hosts)
+}
+
+/// Access words, then hosts, as people are shown them.
+pub fn listed(access: Access, hosts: &[String]) -> Vec<String> {
+    access.words().map(|w| w.to_string()).chain(hosts.iter().cloned()).collect()
 }
 
 /// Puts the directory `new` at `dest`, by rename: the one there before, if
@@ -722,13 +722,11 @@ fn replace_dir(new: &Path, dest: &Path) -> Result<(), String> {
 
 /// Removes the catalog app `app` from `tree`; any other is refused.
 pub fn uninstall(tree: &Path, app: &str) -> Result<(), String> {
-    if !valid_name(app) {
-        return Err(format!("{app}: not an app's name"));
-    }
-    if installed(tree, app)?.is_none() {
+    let app: Name = app.parse().map_err(|_| format!("{app}: not an app's name"))?;
+    if installed(tree, &app)?.is_none() {
         return Err(format!("no app {app} in the tree"));
     }
-    let dir = tree.join("apps").join(app);
+    let dir = tree.join("apps").join(app.as_str());
     let gone = tree.join("apps").join(format!(".{app}.gone-{}-{}", std::process::id(), super::unique()));
     std::fs::rename(&dir, &gone).map_err(|e| format!("{}: {e}", dir.display()))?;
     std::fs::remove_dir_all(&gone).map_err(|e| format!("{}: {e}", gone.display()))

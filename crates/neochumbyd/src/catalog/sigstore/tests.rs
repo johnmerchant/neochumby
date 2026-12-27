@@ -24,7 +24,7 @@ fn real() -> Value {
 }
 
 fn ours(sha256: &str) -> Expect<'_> {
-    Expect { owner: "johnmerchant", repo: "neochumby", sha256 }
+    Expect { owner: "johnmerchant", repo: "neochumby", sha256: digest(sha256).unwrap() }
 }
 
 /// The payload of `b`, changed by `f`, put back.
@@ -47,17 +47,17 @@ fn a_real_attestation_verifies() {
     assert_eq!(v.workflow, ".github/workflows/ci.yml@refs/heads/main");
     assert_eq!(v.signed_at, 1793357298);
     // Owners and repositories match whatever their case.
-    let e = Expect { owner: "JohnMerchant", repo: "NeoChumby", sha256: &REAL_SHA256.to_uppercase() };
+    let e = Expect { owner: "JohnMerchant", repo: "NeoChumby", sha256: digest(&REAL_SHA256.to_uppercase()).unwrap() };
     assert!(verify(&Trust::public_good(), &real(), &e).is_ok());
 }
 
 #[test]
 fn a_real_attestation_of_another_repository_or_file_doesnt() {
     let t = Trust::public_good();
-    let other = Expect { owner: "someone", repo: "neochumby", sha256: REAL_SHA256 };
+    let other = Expect { owner: "someone", repo: "neochumby", sha256: digest(REAL_SHA256).unwrap() };
     let e = verify(&t, &real(), &other).unwrap_err();
     assert!(e.contains("workflow of https://github.com/someone/neochumby"), "{e}");
-    let other = Expect { owner: "johnmerchant", repo: "neochumby-weather", sha256: REAL_SHA256 };
+    let other = Expect { owner: "johnmerchant", repo: "neochumby-weather", sha256: digest(REAL_SHA256).unwrap() };
     assert!(verify(&t, &real(), &other).is_err());
     let e = verify(&t, &real(), &ours(&"0".repeat(64))).unwrap_err();
     assert!(e.contains("other files"), "{e}");
@@ -268,7 +268,7 @@ impl Fake {
 }
 
 fn weather(sha256: &str) -> Expect<'_> {
-    Expect { owner: "someone", repo: "neochumby-weather", sha256 }
+    Expect { owner: "someone", repo: "neochumby-weather", sha256: digest(sha256).unwrap() }
 }
 
 #[test]

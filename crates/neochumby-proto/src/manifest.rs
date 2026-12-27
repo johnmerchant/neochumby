@@ -17,6 +17,9 @@ use std::num::NonZeroU16;
 use std::path::Path;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::Release;
 use crate::{Name, Sha256, invalid};
 
 /// The file's name, in the app's directory.
@@ -186,7 +189,8 @@ impl fmt::Display for Font {
 }
 
 /// Something an app may be given beyond its jail, by its word in `access`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Word {
     /// /dev/fb0, for its exec (in front), never its service, in place of a
     /// terminal: it draws the screen itself.
@@ -247,12 +251,12 @@ impl Word {
 
     /// Whether an app from the catalog is never given it, whatever it asks:
     /// `root` (no jail at all), `system`, `terminal`, `logs` (what the
-    /// Chumby and its apps wrote, which may be anything) and `network`,
-    /// which belongs to its companion on the server.
+    /// Chumby and its apps wrote, which may be anything), `storage`, and
+    /// `network`, which belongs to its companion on the server.
     pub const fn never_for_catalog(self) -> bool {
         match self {
-            Word::Root | Word::System | Word::Terminal | Word::Logs | Word::Network => true,
-            Word::Fb | Word::Touch | Word::Speaker | Word::Accel | Word::Storage => false,
+            Word::Root | Word::System | Word::Terminal | Word::Logs | Word::Storage | Word::Network => true,
+            Word::Fb | Word::Touch | Word::Speaker | Word::Accel => false,
         }
     }
 }
@@ -273,8 +277,10 @@ impl FromStr for Word {
     }
 }
 
-/// An app's `access`: the [`Word`]s it lists, none without the line.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+/// An app's `access`: the [`Word`]s it lists, none without the line. serde
+/// has it as a list of them, each once.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Word>", into = "Vec<Word>")]
 pub struct Access(u16);
 
 impl Access {
@@ -293,8 +299,19 @@ impl Access {
         Access(self.0 | Access::bit(w))
     }
 
-    pub fn is_empty(self) -> bool {
+    /// Its words that aren't in `other`.
+    #[must_use]
+    pub const fn without(self, other: Access) -> Access {
+        Access(self.0 & !other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// With `w`, which it hasn't yet.
+    fn and(self, w: Word) -> Result<Access, String> {
+        if self.has(w) { Err(format!("{w} twice")) } else { Ok(self.with(w)) }
     }
 
     pub fn words(self) -> impl Iterator<Item = Word> {
@@ -318,10 +335,20 @@ impl FromIterator<Word> for Access {
 impl FromStr for Access {
     type Err = String;
     fn from_str(s: &str) -> Result<Access, String> {
-        s.split(',').try_fold(Access::NONE, |a, w| {
-            let w: Word = w.parse()?;
-            if a.has(w) { Err(format!("{w} twice")) } else { Ok(a.with(w)) }
-        })
+        s.split(',').try_fold(Access::NONE, |a, w| a.and(w.parse()?))
+    }
+}
+
+impl TryFrom<Vec<Word>> for Access {
+    type Error = String;
+    fn try_from(words: Vec<Word>) -> Result<Access, String> {
+        words.into_iter().try_fold(Access::NONE, Access::and)
+    }
+}
+
+impl From<Access> for Vec<Word> {
+    fn from(a: Access) -> Vec<Word> {
+        a.words().collect()
     }
 }
 
@@ -409,10 +436,8 @@ pub struct Manifest {
     /// The bytes themselves.
     pub tap: Vec<u8>,
     pub frontend: Option<Name>,
-    /// Installed from the catalog.
-    pub catalog: bool,
-    /// The crate it was installed from, for a person to read.
-    pub krate: Option<String>,
+    /// Installed from the catalog: what it is there.
+    pub catalog: Option<Release>,
 }
 
 /// An empty manifest's: nothing, and `interrupt` as it is unless said.
@@ -439,8 +464,7 @@ impl Default for Manifest {
             font: None,
             tap: Vec::new(),
             frontend: None,
-            catalog: false,
-            krate: None,
+            catalog: None,
         }
     }
 }
@@ -497,6 +521,7 @@ impl Manifest {
         }
         let mut m = Manifest::default();
         let (mut aot, mut aot_key, mut aot_sha256) = (None, None, None);
+        let (mut source, mut krate) = (false, None);
         let mut seen: Vec<&str> = Vec::new();
         for l in s.lines() {
             let (k, v) = l.split_once('=').ok_or_else(|| format!("{l:?} is not key=value"))?;
@@ -510,11 +535,11 @@ impl Manifest {
                 "aot-sha256" => v.parse().map(|v| aot_sha256 = Some(v)).map_err(|e: crate::BadHash| e.to_string()),
                 "network" => list(v, host).map(|v| m.network = v),
                 "source" if v == "catalog" => {
-                    m.catalog = true;
+                    source = true;
                     Ok(())
                 }
                 "source" => Err(format!("{v:?} is not catalog")),
-                "crate" => text(v).map(|v| m.krate = Some(v)),
+                "crate" => v.parse().map(|v| krate = Some(v)),
                 _ => m.set(k, v),
             };
             set.map_err(|e| format!("{k}: {e}"))?;
@@ -524,6 +549,10 @@ impl Manifest {
             (Some(file), Some(key), Some(sha256)) => Some(Aot { file, key, sha256 }),
             _ => return Err("aot, aot-key and aot-sha256 come together".into()),
         };
+        if source != krate.is_some() {
+            return Err("source and crate come together".into());
+        }
+        m.catalog = krate;
         if m.exec.is_some() && m.wasm.is_some() {
             return Err("wasm: an app's front is its exec or its wasm module, not both".into());
         }
@@ -601,7 +630,7 @@ impl Manifest {
             if *app == name {
                 return Err("frontend: an app is its own frontend already".into());
             }
-            if self.catalog {
+            if self.catalog.is_some() {
                 return Err("frontend: an app from the catalog is never another's frontend".into());
             }
         }
@@ -616,7 +645,7 @@ impl Manifest {
     /// (`approved`, from the session), and never for an app from the
     /// catalog, whatever its manifest names.
     pub fn service_for(&self, approved: Option<&Name>) -> Option<&Name> {
-        self.frontend.as_ref().filter(|f| !self.catalog && approved == Some(*f))
+        self.frontend.as_ref().filter(|f| self.catalog.is_none() && approved == Some(*f))
     }
 }
 
@@ -647,7 +676,6 @@ impl fmt::Display for Manifest {
             tap,
             frontend,
             catalog,
-            krate,
         } = self;
         let mut line = |k: &str, v: Option<&dyn fmt::Display>| match v {
             Some(v) => writeln!(f, "{k}={v}"),
@@ -684,8 +712,8 @@ impl fmt::Display for Manifest {
         line("font", some(font))?;
         line("tap", some(&(!tap.is_empty()).then(|| escape(tap))))?;
         line("frontend", some(frontend))?;
-        line("source", some(&catalog.then_some("catalog")))?;
-        line("crate", some(krate))
+        line("source", some(&catalog.as_ref().map(|_| "catalog")))?;
+        line("crate", some(catalog))
     }
 }
 
@@ -807,6 +835,9 @@ mod tests {
             "frontend=Air Play",
             "network=a b",
             "source=tree",
+            "source=catalog",
+            "crate=neochumby-weather@1.2.0",
+            "source=catalog\ncrate=weather",
             "aot=x.aot",
             "aot=x.aot\naot-key=k",
             "aot=x.aot\naot-key=k\naot-sha256=ab",
@@ -827,7 +858,7 @@ mod tests {
         let m = Manifest::parse("wasm=x.wasm\n").unwrap();
         assert_eq!(m.service_for(Some(&airplay)), None, "not a frontend");
         // Named and approved, but it came from the catalog.
-        let m = Manifest::parse("wasm=x.wasm\nfrontend=airplay\nsource=catalog\n").unwrap();
+        let m = Manifest::parse("wasm=x.wasm\nfrontend=airplay\nsource=catalog\ncrate=neochumby-x@1.0.0\n").unwrap();
         assert_eq!(m.service_for(Some(&airplay)), None);
         assert!(m.check("x").unwrap_err().contains("catalog"));
     }
@@ -850,8 +881,14 @@ mod tests {
             assert_eq!(Access::from_iter([w]).words().collect::<Vec<_>>(), [w]);
         }
         let never: Vec<&str> = Word::ALL.iter().filter(|w| w.never_for_catalog()).map(|w| w.as_str()).collect();
-        assert!(never.iter().all(|w| crate::catalog::NEVER.contains(w)), "{never:?}");
-        assert_eq!(never.len(), crate::catalog::NEVER.len());
+        assert_eq!(never, ["system", "network", "terminal", "logs", "storage", "root"]);
+        let both: Access = "fb,touch".parse().unwrap();
+        assert_eq!(both.without(Access::NONE.with(Word::Fb)), Access::NONE.with(Word::Touch));
+        // serde's way: a list of words, each known and once.
+        use crate::channel::{decode, encode};
+        assert_eq!(decode::<Access>(&encode(&both).unwrap()).unwrap(), both);
+        assert!(decode::<Access>(&encode(&vec![Word::Fb, Word::Fb]).unwrap()).is_err());
+        assert!(decode::<Access>(&[1, Word::ALL.len() as u8]).is_err());
     }
 
     #[test]

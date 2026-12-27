@@ -302,7 +302,7 @@ fn main() -> ExitCode {
         eprintln!("neochumby-wasm: {name}: refused: {why}");
         std::process::exit(2)
     };
-    if manifest.catalog && !locked.seccomp && !trusted {
+    if manifest.catalog.is_some() && !locked.seccomp && !trusted {
         refused("a catalog app runs only on a kernel with seccomp (Linux 5 and later), unless its owner trusts it");
     }
     let mut inst = match loaded.module.instantiate(STACK, MAX_PAGES, Box::new(host)) {

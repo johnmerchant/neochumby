@@ -13,7 +13,6 @@ neochumby-sys.workspace = true
 png = "0.18"
 serde.workspace = true
 serde_json = "1"
-sha2 = "0.11"
 # The catalog's .crate files (tar.gz).
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

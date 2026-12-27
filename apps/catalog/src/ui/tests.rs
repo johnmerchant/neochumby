@@ -1,32 +1,32 @@
 //! GET APPS's screens at Spleen 6x12 (53x20) and 5x8 (64x30), driven by
 //! taps where they land and by the server's answers.
 
-use neochumby_proto::catalog::{Answer, Ask, Details, Installed, Listing, Page};
+use neochumby_proto::catalog::Page;
 
 use super::*;
+
+fn release(s: &str) -> Release {
+    s.parse().unwrap()
+}
 
 const COLS: usize = 53;
 const ROWS: usize = 20;
 
 fn listing(i: usize) -> Listing {
     Listing {
-        krate: format!("neochumby-app{i}"),
-        version: "1.0.0".into(),
-        app: format!("app{i}"),
+        release: release(&format!("neochumby-app{i}@1.0.0")),
         title: if i == 0 { "WEATHER".into() } else { String::new() },
         publisher: if i == 0 { "someone".into() } else { String::new() },
         description: "Forecasts for your city, by touch, with a long description that goes on".into(),
         downloads: 12_345,
         recent_downloads: 56,
         stars: Some(3),
-        verified: if i == 0 {
-            Some(true)
-        } else if i == 1 {
-            Some(false)
-        } else {
-            None
+        standing: match i {
+            0 => Standing::Signed,
+            1 => Standing::Unsigned,
+            3 => Standing::Refused,
+            _ => Standing::NotLookedUp,
         },
-        refused: i == 3,
     }
 }
 
@@ -37,20 +37,19 @@ fn page(from: u32, total: u32) -> Answer {
 
 fn weather() -> Details {
     Details {
-        krate: "neochumby-app0".into(),
-        version: "1.0.0".into(),
-        app: "app0".into(),
         title: "WEATHER".into(),
         publisher: "someone".into(),
         description: "Forecasts for your city".into(),
         downloads: 12_345,
-        verified: true,
-        access: vec!["fb".into(), "touch".into()],
+        access: "fb,touch".parse().unwrap(),
         network: vec!["api.open-meteo.com".into()],
         companion: true,
         size: 180 * 1024,
         compiled: true,
-        ..Default::default()
+        ..Details::new(
+            release("neochumby-app0@1.0.0"),
+            Verdict::Signed { workflow: ".github/workflows/release.yml@refs/tags/v1.0.0".into() },
+        )
     }
 }
 
@@ -164,7 +163,7 @@ fn empty_and_unreachable_say_so() {
 fn details_then_install_approved_on_the_chumby_then_the_server() {
     let mut app = connected(3);
     let effects = tap(&mut app, "WEATHER");
-    assert_eq!(effects, [Effect::Send(Ask::Details { krate: "neochumby-app0".into(), version: "1.0.0".into() })]);
+    assert_eq!(effects, [Effect::Send(Ask::Details(release("neochumby-app0@1.0.0")))]);
     assert!(app.draw(COLS, ROWS).text().contains("Looking up WEATHER on the server"));
     app.answer(Answer::Details(Box::new(weather())), ROWS);
 
@@ -189,9 +188,8 @@ fn details_then_install_approved_on_the_chumby_then_the_server() {
     assert_eq!(
         effects,
         [Effect::Send(Ask::Install {
-            krate: "neochumby-app0".into(),
-            version: "1.0.0".into(),
-            access: vec!["fb".into(), "touch".into()],
+            release: release("neochumby-app0@1.0.0"),
+            access: "fb,touch".parse().unwrap(),
             network: vec!["api.open-meteo.com".into()],
         })]
     );
@@ -207,9 +205,13 @@ fn details_then_install_approved_on_the_chumby_then_the_server() {
     assert!(t.starts_with(" INSTALLING WEATHER"), "{t}");
     assert!(t.contains("- Approved on the server.\n - Compiling it for the Chumby.\n"), "{t}");
 
-    let home: Vec<String> = ["airplay", "app0", "clock", "doom", "logs"].map(String::from).to_vec();
-    let installed =
-        |restarts| Answer::Installed { app: "app0".into(), title: "WEATHER".into(), home: home.clone(), restarts };
+    let home: Vec<Name> = ["airplay", "app0", "clock", "doom", "logs"].map(|a| a.parse().unwrap()).to_vec();
+    let installed = |restarts| Answer::Installed {
+        app: "app0".parse().unwrap(),
+        title: "WEATHER".into(),
+        home: home.clone(),
+        restarts,
+    };
     let effects = app.answer(installed(true), ROWS);
     assert_eq!(effects, [Effect::Send(Ask::List { from: 0 })], "what's installed has changed");
     let t = app.draw(COLS, ROWS).text();
@@ -248,10 +250,12 @@ fn refused_access_is_shown_and_cannot_be_got() {
     let mut app = connected(1);
     tap(&mut app, "WEATHER");
     let d = Details {
-        access: vec!["touch".into()],
-        refused: vec!["root".into(), "terminal".into()],
+        access: "touch".parse().unwrap(),
+        verdict: Verdict::Refused {
+            why: "it asks for \"root\", which a catalog app is never granted".into(),
+            asks: vec!["root".into(), "terminal".into()],
+        },
         network: Vec::new(),
-        problem: "it asks for \"root\", which a catalog app is never granted".into(),
         ..weather()
     };
     app.answer(Answer::Details(Box::new(d)), ROWS);
@@ -259,6 +263,19 @@ fn refused_access_is_shown_and_cannot_be_got() {
     assert!(t.contains("- root: REFUSED, never for a catalog app"), "{t}");
     assert!(t.contains("- terminal: REFUSED"), "{t}");
     assert!(t.contains("Can't be installed:"), "{t}");
+    assert_eq!(tap(&mut app, "GET"), []);
+    assert!(matches!(app.view, View::Details { .. }), "GET does nothing");
+}
+
+#[test]
+fn an_unsigned_app_says_so_and_cannot_be_got() {
+    let mut app = connected(1);
+    tap(&mut app, "WEATHER");
+    let verdict = Verdict::Unsigned { why: "it isn't signed: no attestation of its app .wasm".into() };
+    app.answer(Answer::Details(Box::new(Details { verdict, ..weather() })), ROWS);
+    let f = app.draw(COLS, ROWS);
+    assert!(f.row(1).ends_with("UNSIGNED"), "{}", f.text());
+    assert!(f.text().contains("Can't be installed: it isn't signed"), "{}", f.text());
     assert_eq!(tap(&mut app, "GET"), []);
     assert!(matches!(app.view, View::Details { .. }), "GET does nothing");
 }
@@ -279,11 +296,9 @@ fn installed_apps_update_and_remove() {
     let mut app = App::new();
     app.connected();
     let installed = Installed {
-        app: "app0".into(),
+        release: release("neochumby-app0@0.9.0"),
         title: "WEATHER".into(),
-        krate: "neochumby-app0".into(),
-        version: "0.9.0".into(),
-        access: vec!["fb".into(), "touch".into()],
+        access: "fb,touch".parse().unwrap(),
     };
     app.answer(
         Answer::Page(Page {
@@ -303,8 +318,8 @@ fn installed_apps_update_and_remove() {
     assert_eq!(f.row(3), "  uses the screen and touch");
     // Its details are the newest version's.
     let effects = tap(&mut app, "WEATHER");
-    assert_eq!(effects, [Effect::Send(Ask::Details { krate: "neochumby-app0".into(), version: "1.0.0".into() })]);
-    let d = Details { installed: Some("0.9.0".into()), more: vec!["speaker".into()], ..weather() };
+    assert_eq!(effects, [Effect::Send(Ask::Details(release("neochumby-app0@1.0.0")))]);
+    let d = Details { installed: Some("0.9.0".parse().unwrap()), more: vec!["speaker".into()], ..weather() };
     app.answer(Answer::Details(Box::new(d)), ROWS);
     let t = app.draw(COLS, ROWS).text();
     assert!(t.contains("v0.9.0 installed; this asks for more: speaker"), "{t}");
@@ -314,11 +329,11 @@ fn installed_apps_update_and_remove() {
     tap(&mut app, "CANCEL");
     tap(&mut app, "REMOVE");
     assert!(app.draw(COLS, ROWS).text().starts_with(" REMOVE WEATHER?"));
-    assert_eq!(tap(&mut app, "REMOVE"), [Effect::Send(Ask::Remove { app: "app0".into() })]);
+    assert_eq!(tap(&mut app, "REMOVE"), [Effect::Send(Ask::Remove { app: "app0".parse().unwrap() })]);
     app.answer(Answer::Waiting { code: "ABCD-EF23".into(), minutes: 10 }, ROWS);
     assert!(app.draw(COLS, ROWS).text().contains("and WEATHER is removed."));
     app.answer(Answer::Progress("Approved on the server.".into()), ROWS);
-    app.answer(Answer::Removed { app: "app0".into() }, ROWS);
+    app.answer(Answer::Removed { app: "app0".parse().unwrap() }, ROWS);
     assert!(app.draw(COLS, ROWS).text().contains("WEATHER is removed."));
     tap(&mut app, "MORE APPS");
     assert_eq!(app.view, View::Catalog);
@@ -351,11 +366,11 @@ fn a_held_target_is_lit() {
 
 #[test]
 fn where_home_lists_it() {
-    let listed = |n: usize| (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>();
-    assert_eq!(home_place(&listed(4), "a3"), Some(Place { page: 1, pages: 1, row: 4 }));
-    assert_eq!(home_place(&listed(5), "a3"), Some(Place { page: 2, pages: 2, row: 1 }));
-    assert_eq!(home_place(&listed(7), "a6"), Some(Place { page: 3, pages: 3, row: 1 }));
-    assert_eq!(home_place(&listed(2), "b"), None);
+    let listed = |n: usize| (0..n).map(|i| format!("a{i}").parse().unwrap()).collect::<Vec<Name>>();
+    assert_eq!(home_place(&listed(4), &"a3".parse().unwrap()), Some(Place { page: 1, pages: 1, row: 4 }));
+    assert_eq!(home_place(&listed(5), &"a3".parse().unwrap()), Some(Place { page: 2, pages: 2, row: 1 }));
+    assert_eq!(home_place(&listed(7), &"a6".parse().unwrap()), Some(Place { page: 3, pages: 3, row: 1 }));
+    assert_eq!(home_place(&listed(2), &"b".parse().unwrap()), None);
 }
 
 #[test]

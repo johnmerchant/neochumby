@@ -100,7 +100,7 @@ pub fn run(tree: &Path, state: &Path, confine: &Confine, chumby: &Name, app: &Na
     let Some(m) = crate::tree::manifest(&dir) else { return s.send(&Msg::Closed) };
     let exe = match m.companion {
         // Never an app from the catalog's.
-        Some(Companion::Catalog) if !m.catalog => return crate::catalog::chumby::run(tree, state, chumby, s),
+        Some(Companion::Catalog) if m.catalog.is_none() => return crate::catalog::chumby::run(tree, state, chumby, s),
         Some(Companion::Catalog) | None => return s.send(&Msg::Closed),
         Some(Companion::File(f)) => dir.join(f),
     };

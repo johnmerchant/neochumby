@@ -10,7 +10,9 @@
 //! and whether it would be slow); the owner's approval; the wait for the
 //! server's; progress; and where the new app is in home.
 
-use neochumby_proto::catalog::{Answer, Ask, Details, Installed, Listing, NEVER, PAGE};
+use neochumby_proto::Name;
+use neochumby_proto::catalog::{Answer, Ask, Details, Installed, Krate, Listing, PAGE, Release, Standing, Verdict};
+use neochumby_proto::manifest::{Access, Word};
 
 use crate::screen::{Color, Frame, Rect, Style, wrap};
 
@@ -86,7 +88,7 @@ pub enum View {
     },
     /// The owner's approval of a removal.
     ApproveRemove {
-        app: String,
+        app: Name,
         title: String,
         from: From,
     },
@@ -130,7 +132,7 @@ pub struct Place {
 const HOME_ROWS: usize = 4;
 
 /// Where home lists `app`, given the apps it lists in its order.
-pub fn home_place(listed: &[String], app: &str) -> Option<Place> {
+pub fn home_place(listed: &[Name], app: &Name) -> Option<Place> {
     let i = listed.iter().position(|a| a == app)?;
     if listed.len() <= HOME_ROWS {
         return Some(Place { page: 1, pages: 1, row: i + 1 });
@@ -306,7 +308,8 @@ impl App {
                 return self.refresh();
             }
             Answer::Removed { app } => {
-                let title = self.cache.installed.iter().find(|i| i.app == app).map(|i| i.title.clone()).unwrap_or(app);
+                let title = self.cache.installed.iter().find(|i| *i.release.app() == app);
+                let title = title.map_or_else(|| app.to_string(), |i| i.title.clone());
                 self.view = View::Removed { title };
                 return self.refresh();
             }
@@ -333,8 +336,8 @@ impl App {
     }
 
     /// The listing with `krate`'s newest version, if it has come.
-    fn listing(&self, krate: &str) -> Option<&Listing> {
-        self.cache.apps.iter().flatten().find(|l| l.krate == krate)
+    fn listing(&self, krate: &Krate) -> Option<&Listing> {
+        self.cache.apps.iter().flatten().find(|l| l.release.krate == *krate)
     }
 
     /// What the tap on `a` does.
@@ -360,15 +363,15 @@ impl App {
             }
             Action::Pick(i) => {
                 if let Some(Some(l)) = self.cache.apps.get(i) {
-                    let ask = Ask::Details { krate: l.krate.clone(), version: l.version.clone() };
+                    let ask = Ask::Details(l.release.clone());
                     self.view = View::Busy { what: format!("Looking up {}", name(l)), from: From::Catalog };
                     return vec![Effect::Send(ask)];
                 }
             }
             Action::PickInstalled(i) => {
                 if let Some(inst) = self.cache.installed.get(i) {
-                    let version = self.listing(&inst.krate).map_or(inst.version.clone(), |l| l.version.clone());
-                    let ask = Ask::Details { krate: inst.krate.clone(), version };
+                    let newest = self.listing(&inst.release.krate).map_or(&inst.release, |l| &l.release);
+                    let ask = Ask::Details(newest.clone());
                     self.view = View::Busy { what: format!("Looking up {}", inst.title), from: From::Installed };
                     return vec![Effect::Send(ask)];
                 }
@@ -387,19 +390,14 @@ impl App {
             }
             Action::Get => {
                 if let View::Details { d, from } = &self.view
-                    && installable(d)
+                    && d.installable()
                 {
                     self.view = View::Approve { d: d.clone(), from: *from };
                 }
             }
             Action::Allow => {
                 if let View::Approve { d, from } = &self.view {
-                    let ask = Ask::Install {
-                        krate: d.krate.clone(),
-                        version: d.version.clone(),
-                        access: d.access.clone(),
-                        network: d.network.clone(),
-                    };
+                    let ask = Ask::Install { release: d.release.clone(), access: d.access, network: d.network.clone() };
                     self.view = View::Busy { what: format!("Installing {}", d.title), from: *from };
                     return vec![Effect::Send(ask)];
                 }
@@ -408,7 +406,8 @@ impl App {
                 if let View::Details { d, from } = &self.view
                     && d.installed.is_some()
                 {
-                    self.view = View::ApproveRemove { app: d.app.clone(), title: d.title.clone(), from: *from };
+                    self.view =
+                        View::ApproveRemove { app: d.release.app().clone(), title: d.title.clone(), from: *from };
                 }
             }
             Action::AllowRemove => {
@@ -597,23 +596,18 @@ impl App {
             f.fill(Rect { x: 0, y, w: cols, h: ENTRY - 1 }, Style::PLAIN.on(Color::Blue));
         }
         let on = |s: Style| if lit { s.on(Color::Blue) } else { s };
-        let (label, style) = match l.verified {
-            Some(true) => ("signed", SIGNED),
-            Some(false) => ("UNSIGNED", BAD),
-            None if l.refused => ("can't install", BAD),
-            None => ("not looked up", DIM),
-        };
+        let (label, style) = label(l.standing);
         let room = cols.saturating_sub(label.len() + 3);
         f.put(1, y, &cut(&name(l), room), on(TITLE));
         f.put_right(y, 1, label, on(style));
-        let installed = self.cache.installed.iter().find(|i| i.krate == l.krate);
+        let installed = self.cache.installed.iter().find(|i| i.release.krate == l.release.krate);
         let mut second = match &l.publisher[..] {
             "" => String::new(),
             p => format!("by {p}  "),
         };
-        second += &format!("{} downloads  v{}", count(l.downloads), l.version);
+        second += &format!("{} downloads  v{}", count(l.downloads), l.release.version);
         if let Some(i) = installed {
-            second += if i.version == l.version { "  INSTALLED" } else { "  UPDATE" };
+            second += if i.release == l.release { "  INSTALLED" } else { "  UPDATE" };
         }
         f.put(2, y + 1, &cut(&second, cols - 3), on(DIM));
         let desc = wrap(&l.description, cols - 3, 1).pop().unwrap_or_default();
@@ -644,12 +638,12 @@ impl App {
             }
             let on = |s: Style| if lit { s.on(Color::Blue) } else { s };
             f.put(1, y, &a.title, on(TITLE));
-            let newer = self.listing(&a.krate).filter(|l| l.version != a.version);
+            let newer = self.listing(&a.release.krate).filter(|l| l.release != a.release);
             if let Some(l) = newer {
-                f.put_right(y, 1, &format!("v{} out", l.version), on(WARN));
+                f.put_right(y, 1, &format!("v{} out", l.release.version), on(WARN));
             }
-            f.put(2, y + 1, &cut(&format!("{} v{}", a.krate, a.version), cols - 3), on(DIM));
-            f.put(2, y + 2, &cut(&format!("uses {}", plain_list(&a.access)), cols - 3), on(TEXT));
+            f.put(2, y + 1, &cut(&format!("{} v{}", a.release.krate, a.release.version), cols - 3), on(DIM));
+            f.put(2, y + 2, &cut(&format!("uses {}", plain_list(a.access)), cols - 3), on(TEXT));
             f.target(Rect { x: 0, y, w: cols, h: ENTRY - 1 }, Action::PickInstalled(i));
         }
         let mut buttons = vec![("CATALOG", Action::ShowCatalog, BUTTON)];
@@ -663,7 +657,7 @@ impl App {
     fn draw_details(&self, f: &mut Frame<Action>, d: &Details) {
         let cols = f.cols;
         let rows = f.rows;
-        head(f, &d.title_or_name(), &format!("v{}", d.version));
+        head(f, &d.title_or_name(), &format!("v{}", d.release.version));
         let mut y = 1;
         let mut line = |f: &mut Frame<Action>, x: usize, text: &str, style: Style| {
             if y < rows - BAR {
@@ -673,12 +667,7 @@ impl App {
         };
         let by = if d.publisher.is_empty() { String::new() } else { format!("by {}", d.publisher) };
         line(f, 1, &cut(&by, cols.saturating_sub(17)), TEXT);
-        let (label, style) = match (installable(d), d.verified) {
-            (true, _) => ("signed", SIGNED),
-            (false, true) => ("can't install", BAD),
-            (false, false) if d.build.is_empty() => ("can't install", BAD),
-            (false, false) => ("UNSIGNED", BAD),
-        };
+        let (label, style) = label(d.verdict.standing());
         f.put_right(1, 1, label, style);
         line(f, 1, &format!("{} downloads   {}", count(d.downloads), size(d.size)), DIM);
         for l in wrap(&d.description, cols - 2, 2) {
@@ -686,13 +675,17 @@ impl App {
         }
         line(f, 1, "", TEXT);
         line(f, 1, "It asks for:", TITLE);
-        if d.access.is_empty() && d.refused.is_empty() && d.network.is_empty() {
+        let refused = match &d.verdict {
+            Verdict::Refused { asks, .. } => asks.as_slice(),
+            Verdict::Signed { .. } | Verdict::Unsigned { .. } => &[],
+        };
+        if d.access.is_empty() && refused.is_empty() && d.network.is_empty() {
             line(f, 3, "nothing beyond its own files", TEXT);
         }
-        for w in &d.access {
+        for w in d.access.words() {
             line(f, 3, &format!("- {}", word(w)), TEXT);
         }
-        for w in &d.refused {
+        for w in refused {
             line(f, 3, &cut(&format!("- {w}: REFUSED, never for a catalog app"), cols - 4), BAD);
         }
         if !d.network.is_empty() {
@@ -701,8 +694,7 @@ impl App {
                 line(f, 7, &cut(h, cols - 8), TEXT);
             }
         }
-        if !d.problem.is_empty() || !d.refused.is_empty() {
-            let why = if d.problem.is_empty() { "it asks for what is refused".to_string() } else { d.problem.clone() };
+        if let Verdict::Unsigned { why } | Verdict::Refused { why, .. } = &d.verdict {
             for l in wrap(&format!("Can't be installed: {why}"), cols - 2, 3) {
                 line(f, 1, &l, BAD);
             }
@@ -713,21 +705,21 @@ impl App {
             }
         }
         match &d.installed {
-            Some(v) if *v == d.version => line(f, 1, "Installed.", SIGNED),
+            Some(v) if *v == d.release.version => line(f, 1, "Installed.", SIGNED),
             Some(v) if d.more.is_empty() => line(f, 1, &format!("v{v} installed; this asks for nothing more."), TEXT),
             Some(v) => {
                 line(f, 1, &cut(&format!("v{v} installed; this asks for more: {}", d.more.join(", ")), cols - 2), WARN)
             }
             None => {}
         }
-        let get = if installable(d) { BUTTON } else { DIM_BUTTON };
+        let get = if d.installable() { GO } else { DIM_BUTTON };
         let mut buttons = vec![("BACK", Action::Back, BUTTON)];
         match &d.installed {
-            None => buttons.push(("GET", Action::Get, if installable(d) { GO } else { get })),
+            None => buttons.push(("GET", Action::Get, get)),
             Some(v) => {
                 buttons.push(("REMOVE", Action::Remove, STOP));
-                if *v != d.version {
-                    buttons.push(("UPDATE", Action::Get, if installable(d) { GO } else { get }));
+                if *v != d.release.version {
+                    buttons.push(("UPDATE", Action::Get, get));
                 }
             }
         }
@@ -738,7 +730,7 @@ impl App {
         let (cols, rows) = (f.cols, f.rows);
         let update = d.installed.is_some();
         let title = d.title_or_name();
-        head(f, &format!("{} {title}?", if update { "UPDATE" } else { "INSTALL" }), &format!("v{}", d.version));
+        head(f, &format!("{} {title}?", if update { "UPDATE" } else { "INSTALL" }), &format!("v{}", d.release.version));
         let mut y = 2;
         let mut line = |f: &mut Frame<Action>, x: usize, text: &str, style: Style| {
             if y < rows - BAR {
@@ -750,7 +742,7 @@ impl App {
             line(f, 1, &format!("{title} uses nothing beyond its own files."), TEXT);
         } else {
             line(f, 1, &format!("Allow {title} to use:"), TITLE);
-            for w in &d.access {
+            for w in d.access.words() {
                 line(f, 3, &format!("- {}", word(w)), TEXT);
             }
         }
@@ -783,10 +775,19 @@ impl App {
     }
 }
 
-/// Whether an app can be installed, as far as its details say: never one
-/// that isn't signed.
-fn installable(d: &Details) -> bool {
-    d.verified && d.problem.is_empty() && d.refused.is_empty() && d.access.iter().all(|w| !NEVER.contains(&w.as_str()))
+/// What an app's row or its details say of it, and how.
+fn label(s: Standing) -> (&'static str, Style) {
+    match s {
+        Standing::Signed => ("signed", SIGNED),
+        Standing::Unsigned => ("UNSIGNED", BAD),
+        Standing::Refused => ("can't install", BAD),
+        Standing::NotLookedUp => ("not looked up", DIM),
+    }
+}
+
+/// What an app is called: its title, or until that is known its name.
+fn called(title: &str, release: &Release) -> String {
+    if title.is_empty() { release.app().as_str().to_uppercase() } else { title.into() }
 }
 
 trait Named {
@@ -795,13 +796,13 @@ trait Named {
 
 impl Named for Details {
     fn title_or_name(&self) -> String {
-        if self.title.is_empty() { self.app.to_uppercase() } else { self.title.clone() }
+        called(&self.title, &self.release)
     }
 }
 
 /// A listing's title, or its name until the server has looked it up.
 fn name(l: &Listing) -> String {
-    if l.title.is_empty() { l.app.to_uppercase() } else { l.title.clone() }
+    called(&l.title, &l.release)
 }
 
 /// The header: `title` on the left, `right` on the right.
@@ -878,28 +879,29 @@ pub fn size(bytes: u64) -> String {
 }
 
 /// What an access word lets an app do, said plainly.
-pub fn word(w: &str) -> String {
+pub fn word(w: Word) -> &'static str {
     match w {
-        "fb" => "the screen (it draws it itself)".into(),
-        "touch" => "the touchscreen".into(),
-        "speaker" => "the speaker".into(),
-        "accel" => "the accelerometer".into(),
-        w => w.into(),
+        Word::Fb => "the screen (it draws it itself)",
+        Word::Touch => "the touchscreen",
+        w => short(w),
+    }
+}
+
+/// The same, in a list.
+fn short(w: Word) -> &'static str {
+    match w {
+        Word::Fb => "the screen",
+        Word::Touch => "touch",
+        Word::Speaker => "the speaker",
+        Word::Accel => "the accelerometer",
+        // Never a catalog app's.
+        Word::System | Word::Network | Word::Terminal | Word::Logs | Word::Storage | Word::Root => w.as_str(),
     }
 }
 
 /// Access words as a short list: "the screen and touch", or "nothing".
-fn plain_list(words: &[String]) -> String {
-    let short: Vec<&str> = words
-        .iter()
-        .map(|w| match w.as_str() {
-            "fb" => "the screen",
-            "touch" => "touch",
-            "speaker" => "the speaker",
-            "accel" => "the accelerometer",
-            w => w,
-        })
-        .collect();
+fn plain_list(access: Access) -> String {
+    let short: Vec<&str> = access.words().map(short).collect();
     match short.len() {
         0 => "nothing beyond its files".into(),
         1 => short[0].into(),

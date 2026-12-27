@@ -198,7 +198,7 @@ impl Fake {
         self.serve(&format!("/static/{NAME}/{NAME}-{}.crate", p.version), krate.clone());
         let line = serde_json::json!({
             "name": NAME, "vers": p.version, "deps": [], "features": {},
-            "cksum": sha256(p.cksum_of.unwrap_or(&krate)), "yanked": p.yanked,
+            "cksum": sha256(p.cksum_of.unwrap_or(&krate)).to_string(), "yanked": p.yanked,
         });
         let path = "/index/ne/oc/neochumby-weather";
         let mut index = self.routes.lock().unwrap().get(path).map(|r| r.body.clone()).unwrap_or_default();
@@ -212,7 +212,7 @@ impl Fake {
     /// GitHub's attestation of `bytes`, as its attest action makes one in
     /// the crate's repository.
     pub fn attest(&self, bytes: &[u8]) {
-        self.attest_as(bytes, Make { sha256: sha256(bytes), ..Make::default() });
+        self.attest_as(bytes, Make { sha256: sha256(bytes).to_string(), ..Make::default() });
     }
 
     /// GitHub answers nothing useful when asked for `bytes`' attestations.
@@ -265,9 +265,8 @@ fn names_are_pinned_and_indexed_by_crates_io_s_rules() {
     assert!(Spec::parse("crate:neochumby-weather@latest").is_err());
     assert!(Spec::parse("crate:neochumby-weather@1.0.0/../x").is_err());
     let s = spec("1.2.0");
-    assert_eq!((s.app.as_str(), s.index_path()), ("weather", "ne/oc/neochumby-weather".into()));
-    let path = |n: &str| Spec { name: n.into(), version: "1".into(), app: String::new() }.index_path();
-    assert_eq!([path("a"), path("ab"), path("abc"), path("Abcd")], ["1/a", "2/ab", "3/a/abc", "ab/cd/abcd"]);
+    assert_eq!((s.app().as_str(), s.index_path().as_str()), ("weather", "ne/oc/neochumby-weather"));
+    assert_eq!(s.to_string(), "crate:neochumby-weather@1.2.0");
 }
 
 #[test]
@@ -299,7 +298,7 @@ fn installs_checked_and_pinned_without_a_wamrc() {
     assert!(!app.join("app.aot").exists());
     assert_eq!(
         std::fs::read_to_string(app.join("manifest")).unwrap(),
-        "title=WEATHER\ncolor=336699\nwasm=app.wasm\naccess=fb,touch\nneochumbyd=optional\nsource=catalog\ncrate=neochumby-weather@1.2.0\n"
+        "title=WEATHER\nwasm=app.wasm\ncolor=336699\nneochumbyd=optional\naccess=fb,touch\nsource=catalog\ncrate=neochumby-weather@1.2.0\n"
     );
     // Only the temporary directory's rename put it there: nothing else is left.
     assert_eq!(std::fs::read_dir(tree.join("apps")).unwrap().count(), 1);
@@ -359,7 +358,7 @@ fn with_a_companion_signed_too() {
     assert_eq!(std::fs::read(app.join("companion.wasm")).unwrap(), comp);
     assert_eq!(
         std::fs::read_to_string(app.join("manifest")).unwrap(),
-        "title=WEATHER\nwasm=app.wasm\naccess=fb\nneochumbyd=required\ncompanion=companion.wasm\nnetwork=api.open-meteo.com\nsource=catalog\ncrate=neochumby-weather@1.2.0\n"
+        "title=WEATHER\nwasm=app.wasm\ncompanion=companion.wasm\nnetwork=api.open-meteo.com\nneochumbyd=required\naccess=fb\nsource=catalog\ncrate=neochumby-weather@1.2.0\n"
     );
 }
 
@@ -388,7 +387,7 @@ fn compiles_with_wamrc_and_records_the_key() {
     assert_eq!(
         std::fs::read_to_string(app.join("manifest")).unwrap(),
         format!(
-            "title=WEATHER\ncolor=336699\nwasm=app.wasm\naot=app.aot\naot-key={key}\naot-sha256={}\naccess=fb,touch\nneochumbyd=optional\nsource=catalog\ncrate=neochumby-weather@1.2.0\n",
+            "title=WEATHER\nwasm=app.wasm\naot=app.aot\naot-key={key}\naot-sha256={}\ncolor=336699\nneochumbyd=optional\naccess=fb,touch\nsource=catalog\ncrate=neochumby-weather@1.2.0\n",
             sha256(&aot)
         )
     );
@@ -453,6 +452,7 @@ fn refused_access_words() {
         ("terminal", "never granted"),
         ("logs", "never granted"),
         ("network", "its companion's"),
+        ("storage", "never granted"),
         ("camera", "isn't an access word"),
     ] {
         let fake = Fake::start();
@@ -565,7 +565,7 @@ fn an_update_asking_for_more_is_approved_again() {
     // Asking for touch too: the old approval doesn't cover it.
     fake.publish(Publish { version: "1.3.0", ..Publish::default() });
     let plan = prepare(&fake.http(), &spec("1.3.0"), &tree, None).unwrap();
-    assert_eq!(plan.new_asks(), (vec!["touch".to_string()], vec![]));
+    assert_eq!(plan.new_asks(), ("touch".parse().unwrap(), vec![]));
     assert!(plan.summary().contains("it asks for more: touch"));
     assert!(plan.approve(&Approval { yes: true, ..Approval::default() }).is_err());
     assert!(plan.approve(&yes("fb")).is_err());
@@ -579,7 +579,7 @@ fn an_update_asking_for_more_is_approved_again() {
     // Never over an app that isn't the catalog's.
     std::fs::create_dir_all(tree.join("apps/clock")).unwrap();
     std::fs::write(tree.join("apps/clock/manifest"), "exec=neochumby-clock\n").unwrap();
-    let clock = Spec { name: "neochumby-clock".into(), version: "1.0.0".into(), app: "clock".into() };
+    let clock = Spec::parse("crate:neochumby-clock@1.0.0").unwrap();
     assert!(prepare(&fake.http(), &clock, &tree, None).err().unwrap().contains("isn't a catalog app"));
 }
 
@@ -618,11 +618,11 @@ fn discovery_joins_and_ranks() {
     fake.route(search_path, 200, search.to_string(), Some("\"v1\""));
 
     let c = discover::refresh(&fake.http(), &dir).unwrap();
-    let names: Vec<&str> = c.apps.iter().map(|a| a.name.as_str()).collect();
+    let names: Vec<String> = c.apps.iter().map(|a| a.name.to_string()).collect();
     assert_eq!(names, ["neochumby-snake", "neochumby-weather", "neochumby-clock2"]);
     let w = &c.apps[1];
-    assert_eq!((w.app.as_str(), w.version.as_str(), w.stars), ("weather", "0.1.0", Some(9)));
-    assert_eq!(w.spec(), "crate:neochumby-weather@0.1.0");
+    assert_eq!((w.name.app().as_str(), w.version.as_str(), w.stars), ("weather", "0.1.0", Some(9)));
+    assert_eq!(w.spec().to_string(), "crate:neochumby-weather@0.1.0");
     assert_eq!((w.description.as_str(), w.downloads, w.recent_downloads), ("neochumby-weather", 150, 50));
     assert_eq!(c.apps[0].stars, None);
     assert_eq!(c.github.etag.as_deref(), Some("\"v1\""));
@@ -655,13 +655,18 @@ fn repositories_are_compared_normalised() {
     assert_ne!(k("https://github.com/a/b"), k("https://github.com/a/bc"));
     assert_eq!(k("https://github.com"), None);
 
-    let mut apps = vec![
-        discover::Listing { name: "c".into(), recent_downloads: 5, stars: None, ..Default::default() },
-        discover::Listing { name: "b".into(), recent_downloads: 5, stars: Some(3), ..Default::default() },
-        discover::Listing { name: "a".into(), recent_downloads: 1, stars: Some(100), ..Default::default() },
-    ];
+    let app = |name: &str, recent_downloads, stars| discover::Listing {
+        name: format!("neochumby-{name}").parse().unwrap(),
+        version: "1.0.0".parse().unwrap(),
+        description: String::new(),
+        repository: None,
+        downloads: 0,
+        recent_downloads,
+        stars,
+    };
+    let mut apps = vec![app("c", 5, None), app("b", 5, Some(3)), app("a", 1, Some(100))];
     rank(&mut apps);
-    assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
+    assert_eq!(apps.iter().map(|a| a.name.app().as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
 }
 
 /// An app is installed only with an attestation that verifies, for this
@@ -687,14 +692,17 @@ fn only_with_an_attestation_that_verifies() {
     assert_eq!(v.workflow, ".github/workflows/release.yml@refs/tags/v1.2.0");
 
     // Of another file, served under this one's digest.
-    fake.attest_as(&bytes, Make { sha256: sha256(b"another"), ..Make::default() });
+    fake.attest_as(&bytes, Make { sha256: sha256(b"another").to_string(), ..Make::default() });
     assert!(label(&fake).unwrap_err().contains("other files"));
     // Built by another repository's workflow.
     let uri = "https://github.com/mallory/neochumby-weather/.github/workflows/release.yml@refs/heads/main";
-    fake.attest_as(&bytes, Make { sha256: sha256(&bytes), uri: uri.into(), ..Make::default() });
+    fake.attest_as(&bytes, Make { sha256: sha256(&bytes).to_string(), uri: uri.into(), ..Make::default() });
     assert!(label(&fake).unwrap_err().contains("workflow of https://github.com/someone/neochumby-weather"));
     // Signed by someone other than GitHub Actions.
-    fake.attest_as(&bytes, Make { sha256: sha256(&bytes), issuer: "https://example.com", ..Make::default() });
+    fake.attest_as(
+        &bytes,
+        Make { sha256: sha256(&bytes).to_string(), issuer: "https://example.com", ..Make::default() },
+    );
     assert!(label(&fake).unwrap_err().contains("GitHub Actions"));
     // The bundle {} GitHub's API would have been taken at its word for.
     let path = format!("/github/repos/someone/neochumby-weather/attestations/sha256:{}", sha256(&bytes));
@@ -711,7 +719,7 @@ fn only_with_an_attestation_that_verifies() {
 
 /// The installed app at `tree`, as its manifest records it.
 fn installed(tree: &Path) -> String {
-    install::installed(tree, "weather").unwrap().unwrap().krate
+    install::installed(tree, &"weather".parse().unwrap()).unwrap().unwrap().release.to_string()
 }
 
 /// An update asking for nothing new applies by itself, and is logged; one
@@ -732,7 +740,11 @@ fn updates_apply_by_themselves_unless_they_ask_for_more() {
     let bytes = fake.publish(Publish { version: "1.2.1", meta: "title = \"WEATHER\"\n", ..Publish::default() });
     fake.attest(&bytes);
     fake.list(&state, "1.2.1");
-    let updated = Outcome::Updated { app: "weather".into(), from: "1.2.0".into(), to: "1.2.1".into() };
+    let updated = Outcome::Updated {
+        app: "weather".parse().unwrap(),
+        from: "1.2.0".parse().unwrap(),
+        to: "1.2.1".parse().unwrap(),
+    };
     assert_eq!(update::auto_update(&fake.http(), &state, &tree, None), [updated]);
     assert_eq!(installed(&tree), "neochumby-weather@1.2.1");
     let log = std::fs::read_to_string(state.join(update::LOG)).unwrap();
@@ -741,7 +753,7 @@ fn updates_apply_by_themselves_unless_they_ask_for_more() {
     // A newer one that isn't signed: never applied, and logged.
     fake.publish(Publish { version: "1.2.2", meta: "title = \"WEATHER\"\n", unsigned: true, ..Publish::default() });
     fake.list(&state, "1.2.2");
-    let failed = Outcome::Failed { app: "weather".into(), to: "1.2.2".into() };
+    let failed = Outcome::Failed { app: "weather".parse().unwrap(), to: "1.2.2".parse().unwrap() };
     assert_eq!(update::auto_update(&fake.http(), &state, &tree, None), [failed]);
     assert_eq!(installed(&tree), "neochumby-weather@1.2.1");
     let log = std::fs::read_to_string(state.join(update::LOG)).unwrap();
@@ -755,7 +767,7 @@ fn updates_apply_by_themselves_unless_they_ask_for_more() {
     // said once.
     fake.publish(Publish { version: "1.3.0", ..Publish::default() });
     fake.list(&state, "1.3.0");
-    let held = Outcome::Held { app: "weather".into(), to: "1.3.0".into() };
+    let held = Outcome::Held { app: "weather".parse().unwrap(), to: "1.3.0".parse().unwrap() };
     assert_eq!(update::auto_update(&fake.http(), &state, &tree, None), [held]);
     assert_eq!(update::auto_update(&fake.http(), &state, &tree, None), []);
     assert_eq!(installed(&tree), "neochumby-weather@1.2.1");

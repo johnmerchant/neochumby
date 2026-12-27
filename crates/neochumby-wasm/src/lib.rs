@@ -72,7 +72,7 @@ pub fn load<'r>(
             "its .wasm isn't WebAssembly bytecode: refused (compiled code is only ever the tree's own .aot)".into()
         );
     }
-    if manifest.catalog {
+    if manifest.catalog.is_some() {
         grant::catalog_allowed(manifest)?;
     }
     let recorded = aot.zip(manifest.aot.as_ref());
