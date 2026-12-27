@@ -20,10 +20,10 @@
 //!   each time up to five minutes.
 //! - **Input**, only while neochumbyd's settings for this Chumby say
 //!   `dev=on` (as sent on this connection, first and before each input):
-//!   `Msg::Tap` is written to the touchscreen's device (neochumby::input),
-//!   so every reader, the app in front and the escape hatch included, sees
-//!   a touch; it's let go after its hold, or at once if the link fails,
-//!   and then answered. `Msg::Button` sets a level the session reads
+//!   a tap (`Msg::Input`) is written to the touchscreen's device
+//!   (neochumby::input), so every reader, the app in front and the escape
+//!   hatch included, sees a touch; it's let go after its hold, or at once if the link fails,
+//!   and then answered. A button press sets a level the session reads
 //!   alongside the button ([`Remote`]), so a press goes where a real one
 //!   would, except to an app with `button = true`, which reads the switch
 //!   itself: that is refused, and said so. The level goes back up if the
@@ -51,8 +51,8 @@ use std::time::{Duration, Instant};
 use neochumby::conf::{self, Paired};
 use neochumby::fb;
 use neochumby::input::{self, Calibration};
-use neochumby_proto::dev::{BATCH_LINES, Backoff, Lines, LogQueue, shot_chunks};
-use neochumby_proto::{Identity, Msg, PublicKey, Session, Settings, Stream as _, unhex_key, version};
+use neochumby_proto::dev::{self, BATCH_LINES, Backoff, Lines, LogQueue, shot_chunks};
+use neochumby_proto::{Identity, Msg, ScreenSize, Session, Stream as _, version};
 use neochumby_sys::fd::{self, Stdio};
 
 const CONNECT: Duration = Duration::from_secs(5);
@@ -109,7 +109,6 @@ impl Link {
 
 fn start(p: Paired) -> io::Result<Link> {
     let me = Identity::from_secret(&p.secret)?;
-    let server_key = unhex_key(&p.server_key)?;
     let out = io::stdout().as_fd().try_clone_to_owned()?;
     let err = io::stderr().as_fd().try_clone_to_owned()?;
     let log = File::from(err.try_clone()?);
@@ -143,7 +142,7 @@ fn start(p: Paired) -> io::Result<Link> {
     let flag = restart.clone();
     let remote = Arc::new(Remote::default());
     let r = remote.clone();
-    std::thread::spawn(move || link(p, me, server_key, from_tee, flag, r));
+    std::thread::spawn(move || link(p, me, from_tee, flag, r));
     Ok(Link { restart, remote, out, err })
 }
 
@@ -186,14 +185,7 @@ fn tee(mut capture: UnixStream, mut log: File, mut to_link: UnixStream) {
 }
 
 /// The link: connects, serves, and connects again.
-fn link(
-    p: Paired,
-    me: Identity,
-    server_key: PublicKey,
-    mut from_tee: UnixStream,
-    restart: Arc<AtomicBool>,
-    remote: Arc<Remote>,
-) {
+fn link(p: Paired, me: Identity, mut from_tee: UnixStream, restart: Arc<AtomicBool>, remote: Arc<Remote>) {
     let mut backoff = Backoff::new(FIRST_RETRY, LAST_RETRY);
     let mut lines = Lines::default();
     // Taken from the tee and not yet sent.
@@ -201,11 +193,11 @@ fn link(
     let mut failing = false;
     let mut warned = false;
     loop {
-        match connect(&p, &me, &server_key) {
+        match connect(&p, &me) {
             Ok((mut s, on)) => {
                 backoff.reset();
                 failing = false;
-                let mut input = Input { on, warned, remote: &remote };
+                let mut input = Taker { on, warned, remote: &remote };
                 let e = serve(&mut s, &mut from_tee, &mut lines, &mut batch, &restart, &mut input);
                 warned = input.warned;
                 // Nothing stays held by a link that has gone.
@@ -226,20 +218,20 @@ fn link(
 }
 
 /// The session, and whether this Chumby takes input (`dev=on`).
-fn connect(p: &Paired, me: &Identity, server_key: &PublicKey) -> io::Result<(Session, bool)> {
-    let stream = neochumby::line::connect(&p.server, p.api_port, CONNECT)?;
+fn connect(p: &Paired, me: &Identity) -> io::Result<(Session, bool)> {
+    let stream = neochumby::line::connect(&p.server, p.api_port.get(), CONNECT)?;
     stream.set_read_timeout(Some(WRITE))?;
     stream.set_write_timeout(Some(WRITE))?;
-    let mut s = Session::connect(stream, me, server_key)?;
+    let mut s = Session::connect(stream, me, &p.server_key)?;
     // The settings: the session has them already (settings.rs), but the
     // link goes by these, and those sent after, for input.
-    let on = version::hello(&mut s, conf::name(), WRITE)?.dev;
+    let on = version::hello(&mut s, conf::name(), WRITE)?.settings.dev;
     s.send(&Msg::Dev)?;
     Ok((s, on))
 }
 
 /// Input from neochumbyd, on one connection.
-struct Input<'a> {
+struct Taker<'a> {
     /// The settings say `dev=on`.
     on: bool,
     /// Input refused without it has been logged (once a session).
@@ -247,7 +239,7 @@ struct Input<'a> {
     remote: &'a Remote,
 }
 
-impl Input<'_> {
+impl Taker<'_> {
     fn allowed(&mut self) -> Result<(), String> {
         if self.on {
             return Ok(());
@@ -259,7 +251,7 @@ impl Input<'_> {
     }
 
     /// Puts a finger down at (x, y).
-    fn tap(&mut self, x: u16, y: u16, hold_ms: u16) -> Result<Held, String> {
+    fn tap(&mut self, x: u16, y: u16, hold: dev::Hold) -> Result<Held, String> {
         self.allowed()?;
         let (x, y) = (i32::from(x), i32::from(y));
         if x >= fb::W as i32 || y >= fb::H as i32 {
@@ -278,8 +270,8 @@ impl Input<'_> {
         // mid-tap) would make the kernel drop this press as no change.
         file.write_all(&input::touch_up()).map_err(|e| format!("{}: {e}", input::touchscreen()))?;
         file.write_all(&input::touch_down(rx, ry)).map_err(|e| format!("{}: {e}", input::touchscreen()))?;
-        eprintln!("neochumby: neochumbyd taps ({x}, {y}) for {hold_ms} ms");
-        Ok(Held { file, until: Instant::now() + Duration::from_millis(hold_ms.into()) })
+        eprintln!("neochumby: neochumbyd taps ({x}, {y}) for {} ms", hold.ms());
+        Ok(Held { file, until: Instant::now() + Duration::from_millis(hold.ms().into()) })
     }
 
     fn button(&mut self, down: bool) -> Result<(), String> {
@@ -310,14 +302,6 @@ impl Drop for Held {
     }
 }
 
-/// The answer to a tap or a button.
-fn done(r: Result<(), String>) -> Msg {
-    match r {
-        Ok(()) => Msg::Done { ok: true, why: String::new() },
-        Err(why) => Msg::Done { ok: false, why },
-    }
-}
-
 /// Sends the log and answers neochumbyd until the connection fails.
 fn serve(
     s: &mut Session,
@@ -325,7 +309,7 @@ fn serve(
     lines: &mut Lines,
     batch: &mut Vec<String>,
     restart: &AtomicBool,
-    input: &mut Input,
+    input: &mut Taker,
 ) -> io::Error {
     let mut buf = [0u8; 4096];
     // A tap being held, let go (and answered) once its time is up, or
@@ -346,7 +330,7 @@ fn serve(
         }
         if held.as_ref().is_some_and(|h| Instant::now() >= h.until) {
             held = None;
-            if let Err(e) = s.send(&done(Ok(()))) {
+            if let Err(e) = s.send(&Msg::Done(Ok(()))) {
                 return e;
             }
         }
@@ -361,7 +345,7 @@ fn serve(
                 // would take the next touch for the same finger.
                 let before = held.take().map_or(Ok(()), |h| {
                     drop(h);
-                    s.send(&done(Err("the session restarted before the tap ended".into())))
+                    s.send(&Msg::Done(Err("the session restarted before the tap ended".into())))
                 });
                 restart.store(true, Ordering::SeqCst);
                 before
@@ -376,26 +360,26 @@ fn serve(
             }
             Ok(Some(Msg::Shot)) => shot(s),
             Ok(Some(Msg::Config(c))) => {
-                input.on = Settings::from_pairs(c).dev;
+                input.on = c.settings.dev;
                 Ok(())
             }
-            Ok(Some(Msg::Tap { x, y, hold_ms })) => {
+            Ok(Some(Msg::Input(dev::Input::Tap { x, y, hold }))) => {
                 // One finger: one still down is let go first.
                 let before = held.take().map_or(Ok(()), |h| {
                     drop(h);
-                    s.send(&done(Ok(())))
+                    s.send(&Msg::Done(Ok(())))
                 });
-                before.and_then(|()| match input.tap(x, y, hold_ms) {
+                before.and_then(|()| match input.tap(x, y, hold) {
                     Ok(h) => {
                         held = Some(h);
                         Ok(())
                     }
-                    Err(why) => s.send(&done(Err(why))),
+                    Err(why) => s.send(&Msg::Done(Err(why))),
                 })
             }
-            Ok(Some(Msg::Button { down })) => {
+            Ok(Some(Msg::Input(dev::Input::Button { down }))) => {
                 let r = input.button(down);
-                s.send(&done(r))
+                s.send(&Msg::Done(r))
             }
             // Anything else is for a newer session, `Msg::Unknown` included.
             Ok(_) => Ok(()),
@@ -416,7 +400,7 @@ fn shot(s: &mut Session) -> io::Result<()> {
     };
     match screen() {
         Ok(px) => {
-            s.send(&Msg::Screen { width: fb::W as u16, height: fb::H as u16 })?;
+            s.send(&Msg::Screen(ScreenSize::new(fb::W as u16, fb::H as u16)))?;
             for c in shot_chunks(&px) {
                 s.send(&Msg::Data(c.to_vec()))?;
             }
@@ -424,7 +408,7 @@ fn shot(s: &mut Session) -> io::Result<()> {
         }
         Err(e) => {
             eprintln!("neochumby: screenshot: /dev/fb0: {e}");
-            s.send(&Msg::Screen { width: 0, height: 0 })
+            s.send(&Msg::Screen(None))
         }
     }
 }

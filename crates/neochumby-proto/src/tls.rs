@@ -23,7 +23,7 @@ use rustls::{
     ServerConnection, SignatureScheme, StreamOwned,
 };
 
-use crate::{Identity, MAX_MSG, Msg, PublicKey, Stream as Transport, identity, invalid, pq};
+use crate::{Identity, MAX_MSG, Msg, OLDEST, PublicKey, Stream as Transport, identity, invalid, pq};
 
 /// One suite and one key exchange, so nobody in between can talk either
 /// side down to less.
@@ -163,7 +163,7 @@ impl Session {
         let mut s = StreamOwned::new(conn, tcp);
         handshake(&mut s.conn, s.sock.as_mut(), None)?;
         let peer = finish(&s.conn)?;
-        Ok(Session { stream: Stream::Client(s), peer, rbuf: Vec::new(), version: 0 })
+        Ok(Session { stream: Stream::Client(s), peer, rbuf: Vec::new(), version: OLDEST })
     }
 
     /// neochumbyd's side, its peer's key not yet checked; the handshake by
@@ -179,7 +179,7 @@ impl Session {
         let mut s = StreamOwned::new(conn, tcp);
         handshake(&mut s.conn, s.sock.as_mut(), deadline)?;
         let peer = finish(&s.conn)?;
-        Ok(Session { stream: Stream::Server(s), peer, rbuf: Vec::new(), version: 0 })
+        Ok(Session { stream: Stream::Server(s), peer, rbuf: Vec::new(), version: OLDEST })
     }
 
     /// The other side's public key, proven in the handshake.
@@ -195,8 +195,8 @@ impl Session {
         }
     }
 
-    /// The protocol version agreed with the peer: 0 until
-    /// [`crate::version`] has agreed on another.
+    /// The protocol version agreed with the peer: [`OLDEST`] until
+    /// [`crate::version`] has agreed on one.
     pub fn version(&self) -> u16 {
         self.version
     }
@@ -209,7 +209,7 @@ impl Session {
     /// [`io::ErrorKind::Unsupported`]).
     pub fn send(&mut self, msg: &Msg) -> io::Result<()> {
         crate::version::sendable(msg, self.version)?;
-        self.send_body(&msg.encode())
+        self.send_body(&msg.encode()?)
     }
 
     /// Sends an encoded message as it is.

@@ -8,14 +8,15 @@
 use std::io;
 use std::time::Duration;
 
-use neochumby_proto::{Msg, Session};
+use neochumby_proto::dev::clean_line;
+use neochumby_proto::{Msg, Name, Session, Sha256, SyncDone};
 use neochumby_sync::serve::{self, Served};
 
 use crate::api::Api;
-use crate::dev;
+use crate::dev::{self, Synced};
 
 /// Rounds for `name`, the first asked for by `first`, until it hangs up.
-pub fn serve(api: &Api, name: &str, mut s: Session, first: Msg) -> io::Result<()> {
+pub fn serve(api: &Api, name: &Name, mut s: Session, first: Msg) -> io::Result<()> {
     // The Chumby stops reading while it fsyncs a large file to its stick.
     s.stream().set_write_timeout(Some(Duration::from_secs(300)))?;
     let mut m = first;
@@ -24,9 +25,9 @@ pub fn serve(api: &Api, name: &str, mut s: Session, first: Msg) -> io::Result<()
             Msg::SyncHave { live } => round(api, name, &mut s, live)?,
             // The Chumby's word on a round it can't start. (After a round
             // neochumbyd refused, it says so too: already answered.)
-            Msg::SyncDone { ok, detail } => {
+            Msg::SyncDone(how @ (SyncDone::NeedsRestart(_) | SyncDone::Failed(_))) => {
                 if dev::sync_started(&api.state_dir, name) {
-                    dev::sync_answer(&api.state_dir, name, ok, &detail);
+                    dev::sync_answer(&api.state_dir, name, &answer(how));
                 }
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "expected SyncHave")),
@@ -39,26 +40,40 @@ pub fn serve(api: &Api, name: &str, mut s: Session, first: Msg) -> io::Result<()
     }
 }
 
+/// How a round ended, as `neochumbyd sync` is told it.
+fn answer(how: SyncDone) -> Result<Synced, String> {
+    match how {
+        SyncDone::Live(what) => Ok(Synced::Done(what)),
+        SyncDone::NeedsRestart(why) => Ok(Synced::NeedsRestart(why)),
+        SyncDone::Failed(why) => Err(why),
+    }
+}
+
 /// One round, answering `neochumbyd sync` if it asked before the round began.
-fn round(api: &Api, name: &str, s: &mut Session, live: [u8; 32]) -> io::Result<()> {
+fn round(api: &Api, name: &Name, s: &mut Session, live: Option<Sha256>) -> io::Result<()> {
     let _running = dev::round_runs(&api.state_dir, name);
     let asked = dev::sync_started(&api.state_dir, name);
     let r = send(api, name, s, live);
     if asked {
-        let (ok, what) = match &r {
-            Ok(Served::UpToDate) => (true, "up to date".to_string()),
-            Ok(Served::Refused(why)) => (false, why.clone()),
-            Ok(Served::Sent { files, bytes, ok, detail }) => {
-                (*ok, format!("sent {files} files, {bytes} bytes: {detail}"))
+        let how = match &r {
+            Ok(Served::UpToDate) => Ok(Synced::Done("up to date".into())),
+            Ok(Served::Refused(why)) => Err(why.clone()),
+            Ok(Served::Sent { files, bytes, done }) => {
+                let sent = |what| format!("sent {files} files, {bytes} bytes: {what}");
+                match answer(done.clone()) {
+                    Ok(Synced::Done(what)) => Ok(Synced::Done(sent(what))),
+                    Ok(Synced::NeedsRestart(why)) => Ok(Synced::NeedsRestart(why)),
+                    Err(why) => Err(sent(why)),
+                }
             }
-            Err(e) => (false, e.to_string()),
+            Err(e) => Err(e.to_string()),
         };
-        dev::sync_answer(&api.state_dir, name, ok, &what);
+        dev::sync_answer(&api.state_dir, name, &how);
     }
     r.map(|_| ())
 }
 
-fn send(api: &Api, name: &str, s: &mut Session, live: [u8; 32]) -> io::Result<Served> {
+fn send(api: &Api, name: &Name, s: &mut Session, live: Option<Sha256>) -> io::Result<Served> {
     let served = match serve::scan(&api.tree, &api.hashes) {
         Ok(tree) => {
             let r = serve::round(s, live, &tree)?;
@@ -74,8 +89,13 @@ fn send(api: &Api, name: &str, s: &mut Session, live: [u8; 32]) -> io::Result<Se
     match &served {
         Served::UpToDate => {}
         Served::Refused(why) => eprintln!("neochumbyd: sync for {name}: refused: {why}"),
-        Served::Sent { files, bytes, ok, detail } => {
-            let how = if *ok { "done" } else { "failed" };
+        Served::Sent { files, bytes, done } => {
+            let (how, detail) = match done {
+                SyncDone::Live(d) => ("done", d),
+                SyncDone::NeedsRestart(d) => ("needs a restart", d),
+                SyncDone::Failed(d) => ("failed", d),
+            };
+            let detail = clean_line(detail);
             eprintln!("neochumbyd: sync for {name}: sent {files} files, {bytes} bytes; {how}: {detail}");
         }
     }

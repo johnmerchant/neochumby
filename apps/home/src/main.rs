@@ -240,7 +240,7 @@ fn main() {
         listed: all.iter().enumerate().filter(|(_, a)| a.title.is_some() && a.exec.is_some()).map(|(i, _)| i).collect(),
         page: 0,
         network: network::Status::read().line(),
-        title: neochumby::conf::name(),
+        title: neochumby::conf::name().into(),
     };
     let mut pressed: Option<Hit> = None;
     let mut last_clock = Instant::now();

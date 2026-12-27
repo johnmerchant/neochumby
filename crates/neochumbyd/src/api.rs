@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use neochumby_proto::{Identity, Msg, Session, Stream, version};
+use neochumby_proto::{Identity, Msg, Name, Session, Stream, version};
 
 use crate::state::State;
 use crate::{companion, dev, sync};
@@ -86,7 +86,7 @@ struct Counts {
     /// Addresses paired Chumbys have connected from.
     paired_addrs: HashSet<Origin>,
     /// Each paired Chumby's connections, by name.
-    by_chumby: HashMap<String, usize>,
+    by_chumby: HashMap<Name, usize>,
 }
 
 /// One connection's place in the [`Limits`], given back when it is dropped.
@@ -95,7 +95,7 @@ pub struct Slot {
     ip: Origin,
     unknown: bool,
     /// The paired Chumby it is known to be.
-    chumby: Option<String>,
+    chumby: Option<Name>,
 }
 
 impl Limits {
@@ -129,7 +129,7 @@ impl Slot {
     /// The connection is paired Chumby `name`'s: it no longer counts as
     /// unknown, but as one of `name`'s, of which it may hold only so many
     /// (false if it already does).
-    fn known(&mut self, name: &str) -> bool {
+    fn known(&mut self, name: &Name) -> bool {
         let mut c = self.limits.0.lock().unwrap();
         if std::mem::take(&mut self.unknown) {
             c.known(&self.ip);
@@ -138,12 +138,12 @@ impl Slot {
             }
             c.paired_addrs.insert(self.ip.clone());
         }
-        let n = c.by_chumby.entry(name.to_string()).or_default();
+        let n = c.by_chumby.entry(name.clone()).or_default();
         if *n >= MAX_PER_CHUMBY {
             return false;
         }
         *n += 1;
-        self.chumby = Some(name.to_string());
+        self.chumby = Some(name.clone());
         true
     }
 }
@@ -211,17 +211,15 @@ pub fn handle(api: &Api, tcp: impl Stream + 'static, slot: &mut Slot) -> io::Res
     let Some(name) = api.state.paired(s.peer()) else {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "forgotten as it connected"));
     };
-    let Msg::Hello { .. } = s.recv_by(deadline)? else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected Hello"));
-    };
+    version::take_hello(&mut s, deadline)?;
     if !slot.known(&name) {
         return Err(io::Error::other(format!("{name} has {MAX_PER_CHUMBY} connections already")));
     }
     s.send(&Msg::Welcome)?;
-    s.send(&version::config(&api.state.settings(&name)))?;
+    s.send(&version::config(api.state.settings(&name)))?;
     match version::after_config(&mut s, deadline) {
         Ok(Msg::Open { app }) => companion::run(&api.tree, &api.state_dir, &api.confine, &name, &app, s),
-        Ok(m @ (Msg::SyncHave { .. } | Msg::SyncDone { .. })) => sync::serve(api, &name, s, m),
+        Ok(m @ (Msg::SyncHave { .. } | Msg::SyncDone(_))) => sync::serve(api, &name, s, m),
         Ok(Msg::Dev) => dev::run(api, &name, s),
         // A Chumby that came only for its settings hangs up.
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
@@ -233,6 +231,14 @@ pub fn handle(api: &Api, tcp: impl Stream + 'static, slot: &mut Slot) -> io::Res
 mod tests {
     use super::*;
 
+    fn name(s: &str) -> Name {
+        s.parse().unwrap()
+    }
+
+    fn hello(who: &str) -> Msg {
+        Msg::Hello { version: neochumby_proto::VERSION, name: name(who) }
+    }
+
     #[test]
     fn limits() {
         let limits = Arc::new(Limits::default());
@@ -241,7 +247,7 @@ mod tests {
         assert!(limits.admit(a.clone()).is_none(), "too many unknown from one address");
         let from_b = limits.admit(b).unwrap();
         // Known, it makes room for another from its address.
-        assert!(from_a[0].known("den"));
+        assert!(from_a[0].known(&name("den")));
         let more = limits.admit(a).unwrap();
         drop((from_a, from_b, more));
         let c = limits.0.lock().unwrap();
@@ -256,7 +262,7 @@ mod tests {
         let server_key = api.identity.public();
         let chumby = Identity::generate().unwrap();
         let connect = || Session::connect(TcpStream::connect(addr).unwrap(), &chumby, &server_key).unwrap();
-        for first in [Msg::Hello { name: "den".into() }, Msg::Dev, Msg::Open { app: "x".into() }] {
+        for first in [hello("den"), Msg::Dev, Msg::Open { app: name("x") }] {
             let mut s = connect();
             s.send(&first).unwrap();
             assert_eq!(s.recv().unwrap(), Msg::Unpaired, "{first:?}");
@@ -264,14 +270,14 @@ mod tests {
         }
         assert!(api.state.pairs().unwrap().is_empty(), "asking registers nothing");
 
-        api.state.add("den", &chumby.public(), false).unwrap();
+        api.state.add(&name("den"), &chumby.public(), false).unwrap();
         let mut s = connect();
-        s.send(&Msg::Hello { name: "any".into() }).unwrap();
+        s.send(&hello("any")).unwrap();
         assert_eq!(s.recv().unwrap(), Msg::Welcome);
 
-        api.state.forget("den").unwrap();
+        api.state.forget(&name("den")).unwrap();
         let mut s = connect();
-        s.send(&Msg::Hello { name: "den".into() }).unwrap();
+        s.send(&hello("den")).unwrap();
         assert_eq!(s.recv().unwrap(), Msg::Unpaired);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -336,11 +342,11 @@ mod tests {
     fn silent_after_config_is_dropped() {
         let (api, addr, d) = server("silent-config");
         let chumby = Identity::generate().unwrap();
-        api.state.add("den", &chumby.public(), false).unwrap();
+        api.state.add(&name("den"), &chumby.public(), false).unwrap();
         let tcp = TcpStream::connect(addr).unwrap();
         let watch = tcp.try_clone().unwrap();
         let mut s = Session::connect(tcp, &chumby, &api.identity.public()).unwrap();
-        version::hello(&mut s, "den".into(), Duration::from_secs(5)).unwrap();
+        version::hello(&mut s, name("den"), Duration::from_secs(5)).unwrap();
         let took = hung_up(&watch, FIRST_WORDS + Duration::from_secs(10));
         assert!(took <= FIRST_WORDS + Duration::from_secs(2), "{took:?}");
         std::fs::remove_dir_all(&d).unwrap();
@@ -386,21 +392,21 @@ mod tests {
         let limits = Arc::new(Limits::default());
         let chumby = Origin::Ip("192.0.2.9".parse().unwrap());
         let mut s = limits.admit(chumby.clone()).unwrap();
-        assert!(s.known("den"));
+        assert!(s.known(&name("den")));
         let others: Vec<Slot> = (0..MAX_UNKNOWN)
             .map(|i| limits.admit(Origin::Ip(IpAddr::from([198, 51, 100, (i / MAX_UNKNOWN_PER_ADDR) as u8]))).unwrap())
             .collect();
         assert!(limits.admit(Origin::Ip("203.0.113.1".parse().unwrap())).is_none(), "the unknown share is full");
         let mut again = limits.admit(chumby.clone()).expect("a paired Chumby's address has slots kept for it");
-        assert!(again.known("den"));
+        assert!(again.known(&name("den")));
         let mut den: Vec<Slot> = vec![s, again];
         while den.len() < MAX_PER_CHUMBY {
             let mut s = limits.admit(chumby.clone()).unwrap();
-            assert!(s.known("den"));
+            assert!(s.known(&name("den")));
             den.push(s);
         }
         let mut one_more = limits.admit(chumby.clone()).unwrap();
-        assert!(!one_more.known("den"), "den holds its share");
+        assert!(!one_more.known(&name("den")), "den holds its share");
         drop((others, den, one_more));
         let c = limits.0.lock().unwrap();
         assert_eq!((c.all, c.unknown, c.by_addr.len(), c.by_chumby.len()), (0, 0, 0, 0));

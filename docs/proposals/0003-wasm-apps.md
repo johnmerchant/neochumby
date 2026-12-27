@@ -113,7 +113,8 @@ module that breaks WAMR has broken one jail, not the session.
 The runner then:
 
 1. Opens what the app's `access` grants (the framebuffer, the touchscreen,
-   the companion channel), and nothing else.
+   the companion channel) and an approved frontend's connection to its app's
+   service, and nothing else.
 2. Reads the module, and its `.aot` if there is one and it was compiled for
    this runner (below).
 3. **Checks the module's imports against the grant.** A module that imports
@@ -137,6 +138,7 @@ native code in the runner, not as bounds-checked wasm.
 | `touch_poll(ptr) -> n`: the next touch, mapped through the Chumby's calibration | `touch` |
 | `accel(ptr) -> ok` | `accel` |
 | `companion_send(ptr, len)`, `companion_recv(ptr, cap, timeout_ms) -> n`: neochumby-proto's typed channel to the app's own companion | a `companion` in the manifest |
+| `service_read(ptr, len) -> n`, `service_write(ptr, len) -> n`, `service_wait(timeout_ms) -> bits`: a frontend's connection to its app's service, made by the runner before it locks down | a `frontend` in the manifest, and the owner's approval of it |
 | `request(ptr, len)`: a line on the session's request pipe (`open <app>`) | always |
 | `now_ms()`, `sleep_ms(ms)`, `log(ptr, len)` | always |
 
@@ -218,7 +220,8 @@ author who publishes a good app and later an update that asks for more.
   root. That is why **untrusted catalog apps are 5+ only**: on 2.6.16 wasm
   runs our own apps, and apps the owner explicitly marks trusted
   (`neochumbyd set NAME trusted=APP,...`).
-- `root`, `system` and `terminal` are never granted to a catalog app.
+- `root`, `system`, `terminal`, `logs` and `storage` are never granted to a
+  catalog app, and it is never another app's `frontend`.
   `network` on the Chumby is refused by default: a catalog app's network
   belongs to its companion, on the server, where it is granted host by host.
 
@@ -366,9 +369,10 @@ compile there. GET APPS on the Chumby itself needs neochumbyd.
 | `wasm = "<bin>"` | the crate | this repository's and an owner's own: build `<bin>` for `wasm32-wasip1` and run it under the runner, instead of `exec` |
 | `network = ["host", ...]` | the crate | the companion's hosts (catalog apps) |
 | `wasm=<file>.wasm`, `aot=<file>.aot`, `aot-key=...` | the tree's manifest | written by tools/tree and neochumbyd |
-| `source=catalog` | the tree's manifest | written by the installer only; such an app is refused on 2.6.16 unless trusted |
+| `source=catalog`, `crate=NAME@VERSION` | the tree's manifest | written by the installer only, both or neither; such an app is refused on 2.6.16 unless trusted |
 
-The schema lives in one place, `neochumby-manifest`, as now.
+The schema lives in one place, `neochumby_proto::manifest`, which
+`neochumby-manifest`, neochumbyd, the session and the runner share.
 
 ## The work, in pull requests
 

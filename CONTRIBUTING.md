@@ -444,7 +444,9 @@ transition = "neochumby-x-wipe"      # optional: animates switches between apps
 ```
 
 `tools/tree` checks the table and writes the tree's `manifest` from it
-(`neochumby-manifest`). An app with a `companion` must also say
+(`neochumby-manifest`), in the one format every reader shares
+(`neochumby_proto::manifest`): a key or a word that isn't in it is refused,
+and the Chumby leaves out an app whose manifest it can't read. An app with a `companion` must also say
 `neochumbyd = "required"` or `"optional"`: it is never inferred. A
 `files/` directory beside `Cargo.toml`, optional, is copied into the app's
 directory as it is (icons, configuration). An app in its own repository
@@ -631,7 +633,7 @@ which the image hasn't got yet) can't run in a jail. An app with `speaker` may a
 carry on:
 - `play <url>` plays an `http://` stream (no TLS) of at most 200 bytes.
   It may hold only the characters a URL may hold unescaped
-  (`neochumby::session::valid_url`). The session runs `/usr/bin/btplay
+  (`neochumby::session::StreamUrl`). The session runs `/usr/bin/btplay
   --start-daemon <url>` as root, with the URL as one argument and no
   shell. A line that isn't such a URL is ignored, like any unknown line.
 - `play off` stops your app's stream (`btplay --passthru=stop`).
@@ -917,8 +919,8 @@ session's: it binds each service's as it starts, before any app runs,
 and hands it to the service (`NEOCHUMBY_LISTENER`), so no app can take
 another's name first. Another app can do the
 same as that app's **frontend**: it shows the app in its place. Its
-manifest says which (`frontend = "airplay"`), with an `exec`, in text
-mode or with `fb`. The owner approves it in the Chumby's settings,
+manifest says which (`frontend = "airplay"`), with an `exec` or a
+`wasm`, in text mode or with `fb`. The owner approves it in the Chumby's settings,
 `neochumbyd set NAME frontend_<app>=<frontend>` (`-` in the app's name
 written `_`; or the same line in the stick's `neochumby.conf`), from the
 session's next start. Then:
@@ -932,6 +934,18 @@ session's next start. Then:
   tells them apart;
 - the app keeps everything else: its service, its companion, its
   `access`, and the player's `pause` and `resume`.
+
+A frontend built as WebAssembly needs the same approval, and gets the same
+connection from the wasm runner, under its own uid: `neochumby_guest::service`,
+a stream that doesn't wait, and a `wait` for it and stdin together. The
+runner connects **once, before it locks itself down**, to the app its
+manifest names and only if the session says it's approved
+(`NEOCHUMBY_FRONTEND`); after that it can open no socket. So it can't
+connect again: once the service has closed, it asks the session to open the
+app anew (`neochumby_guest::open("airplay")`) and exits. Unapproved, it runs,
+and finds its service closed. In text mode the runner makes its terminal
+raw, which the module can't. An app from the catalog can't be a frontend:
+its installer leaves `frontend` out of the manifest it writes.
 
 An app has at most one approved frontend. One that isn't in the tree, or
 whose manifest names another app, is refused and logged, and the app
@@ -952,7 +966,7 @@ repository of its own, can take its place:
   this repository needs it there. Its
   `frontend` module has the messages, and its `VERSION` their protocol's
   version: messages are only ever added, and one a frontend doesn't know
-  is skipped.
+  comes as `Received::Unknown`, to be passed over.
 - **Connect** with `neochumby::service::connect(neochumby_airplay_proto::APP)`.
   The service says `Hello`, then everything it knows: whether it has its
   receiver, the receiver's name, the track, the cover (RGB565, at most
@@ -961,7 +975,11 @@ repository of its own, can take its place:
   runs the time on while playing. Send `ToService::Control` for play/pause,
   next, previous and the volume. When the connection closes (the service
   restarts with its receiver), connect again.
-- **The manifest:** `frontend = "airplay"` and an `exec`; `fb` and
+- **As WebAssembly,** depend on `neochumby-guest` in place of `neochumby`,
+  and take the connection the runner made: `neochumby_guest::service::connection()`.
+  The messages, `Reader` and `send` are the same. `apps/airplay/wasm` is
+  AirPlay's own screen so (`tools/tree OUT airplay ./apps/airplay/wasm`).
+- **The manifest:** `frontend = "airplay"` and an `exec` (or a `wasm`); `fb` and
   `touch` in `access` to draw the screen yourself, or neither for text
   mode. Not `player`, `service` or `companion`: those stay AirPlay's, and
   AirPlay's service still opens AirPlay, and so your frontend, when a
@@ -972,13 +990,15 @@ repository of its own, can take its place:
 use std::time::Instant;
 
 use neochumby_airplay_proto::frontend::{NowPlaying, ToFrontend, ToService};
-use neochumby_airplay_proto::{APP, Control, Reader, send};
+use neochumby_airplay_proto::{APP, Control, Reader, Received, send};
 
 fn main() -> std::io::Result<()> {
     let mut sock = neochumby::service::connect(APP)?;
     // What's playing, as it changes.
     let (mut reader, mut np) = (Reader::default(), NowPlaying::default());
     while let Some(m) = reader.next::<ToFrontend>(&mut sock)? {
+        // A newer service's: nothing this frontend knows.
+        let Received::Message(m) = m else { continue };
         np.apply(m, Instant::now());
         println!("{} - {} ({:?})", np.track.artist, np.track.title, np.state.play);
     }
@@ -994,7 +1014,8 @@ fn play_pause(sock: &mut std::os::unix::net::UnixStream) -> std::io::Result<()> 
 To wait on touches and the service together, as AirPlay's own does,
 `neochumby_sys::fd::readable` takes both. `dev/emulate-airplay` tests a
 frontend on the emulator, where the receiver is a stand-in
-(`dev/airplay-standin`).
+(`dev/airplay-standin`), given the frontend's directory in a tree as its last
+argument if it draws AirPlay's own screen, as `apps/airplay/wasm` does.
 
 ## Files in the tree
 

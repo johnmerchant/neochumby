@@ -19,6 +19,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use neochumby_proto::Name;
 use neochumby_proto::settings::key;
 use serde_json::{Value, json};
 
@@ -180,7 +181,10 @@ impl Server {
                 let name = arg("name")?;
                 let lines = match &args["lines"] {
                     Value::Null => LOG_DEFAULT,
-                    n => n.as_u64().filter(|n| *n > 0).ok_or("lines is a positive integer")? as usize,
+                    n => {
+                        let n = n.as_u64().filter(|n| *n > 0).ok_or("lines is a positive integer")?;
+                        usize::try_from(n).unwrap_or(usize::MAX)
+                    }
                 };
                 text(self.log(name, lines.min(dev::LOG_LINES)))
             }
@@ -215,24 +219,20 @@ impl Server {
         })
     }
 
-    fn paired(&self, name: &str) -> Result<String, String> {
+    fn paired(&self, name: &str) -> Result<Name, String> {
         let pairs = self.state.pairs().map_err(|e| e.to_string())?;
-        match pairs.iter().any(|(n, _)| n == name) {
-            true => Ok(name.to_string()),
-            false => Err(format!("no Chumby paired as {name}")),
-        }
+        pairs.into_iter().map(|(n, _)| n).find(|n| *n == name).ok_or_else(|| format!("no Chumby paired as {name}"))
     }
 
     fn chumbys(&self) -> Result<String, String> {
         let (starts, players) = (tree::start_apps(&self.tree), tree::players(&self.tree));
         let mut out = String::new();
         for (name, key) in self.state.pairs().map_err(|e| e.to_string())? {
-            let pairs: Vec<String> = self.state.config(&name).iter().map(|(k, v)| format!("{k}={v}")).collect();
-            out += &format!("paired   {name}  {key}  {}\n", pairs.join(" "));
             let settings = self.state.settings(&name);
+            out += &format!("paired   {name}  {key}  {}\n", settings.to_string().trim_end().replace('\n', " "));
             let notes = [
-                tree::start_note(&name, settings.start.as_deref(), &starts),
-                tree::player_note(&name, settings.player.as_deref(), &players),
+                tree::start_note(&name, settings.start.as_ref(), &starts),
+                tree::player_note(&name, settings.player.as_ref(), &players),
             ];
             for note in notes.into_iter().flatten() {
                 out += &format!("         {note}\n");
@@ -261,21 +261,23 @@ impl Server {
                 "{key} is set by the Chumby's owner, with `neochumbyd set {name} {key}=on`, not from here"
             ));
         }
-        self.state.set(name, key, value).map_err(|e| e.to_string())?;
+        let name = self.paired(name)?;
+        self.state.set(&name, key, value).map_err(|e| e.to_string())?;
+        let settings = self.state.settings(&name);
         let mut out = match value {
             "" => format!("{name}: {key} removed"),
             _ => format!("{name}: {key}={value}"),
         };
         if key == key::START {
             let starts = tree::start_apps(&self.tree);
-            if !value.is_empty() && !starts.iter().any(|s| s == value) {
+            if settings.start.is_some_and(|s| !starts.contains(&s)) {
                 out += &format!("\n{value} isn't a start app in the tree; the Chumby will open {}", tree::HOME);
             }
             out += &format!("\n{}", tree::hint(&starts));
         }
         if key == key::PLAYER {
             let players = tree::players(&self.tree);
-            if let Some(note) = tree::player_note(name, Some(value).filter(|v| !v.is_empty()), &players) {
+            if let Some(note) = tree::player_note(&name, settings.player.as_ref(), &players) {
                 out += &format!("\n{note}");
             }
             out += &format!("\n{}", tree::player_hint(&players));
@@ -355,20 +357,20 @@ mod tests {
         assert!(call(&s, "chumbys", json!({}))["content"][0]["text"].as_str().unwrap().contains("paired   den"));
         let r = call(&s, "set", json!({"name": "den", "key": "theme", "value": "dark"}));
         assert_eq!(r["isError"], Value::Null);
-        assert_eq!(s.state.config("den"), [("theme".to_string(), "dark".to_string())]);
+        assert_eq!(s.state.settings(&"den".parse().unwrap()).to_string(), "theme=dark\n");
         let r = call(&s, "set", json!({"name": "attic", "key": "theme", "value": "dark"}));
         assert_eq!(r["isError"], true);
         // Remote input stays the owner's to turn on.
         let r = call(&s, "set", json!({"name": "den", "key": key::DEV, "value": "on"}));
         assert_eq!(r["isError"], true);
-        assert_eq!(s.state.config("den"), [("theme".to_string(), "dark".to_string())]);
+        assert_eq!(s.state.settings(&"den".parse().unwrap()).to_string(), "theme=dark\n");
     }
 
     #[test]
     fn log_returns_its_end() {
         let s = server("log");
         assert_eq!(call(&s, "log", json!({"name": "den"}))["isError"], true);
-        let mut log = dev::LogStore::open(&s.state_dir, "den", dev::LOG_LINES).unwrap();
+        let mut log = dev::LogStore::open(&s.state_dir, &"den".parse().unwrap(), dev::LOG_LINES).unwrap();
         for i in 0..5 {
             log.append(&format!("line {i}")).unwrap();
         }

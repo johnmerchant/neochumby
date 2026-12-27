@@ -32,12 +32,7 @@
 //! asks for; so an app reaches only its own companion. Run by hand (no
 //! session), an app connects itself, with the key, as root.
 //!
-//! On that socket each message is a tag byte, a u32 big-endian length and
-//! that many bytes:
-//! - the app's `o`: open the companion, closing any open already; the
-//!   session answers `o` once it is open, or `e` and why not.
-//! - `d`, either way: one frame for, or from, the companion.
-//! - the session's `c`: the companion has gone; the app's: close it.
+//! What goes over that socket is a [`Relay`] each way.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -49,7 +44,7 @@ use std::time::Duration;
 
 use neochumby_proto::channel::{self, Channel};
 use neochumby_proto::frame::MAX_FRAME;
-use neochumby_proto::{Identity, Msg, Session, unhex_key, version};
+use neochumby_proto::{Identity, Msg, Name, Session, version};
 use neochumby_sys::fd;
 
 use crate::conf::{self, Paired};
@@ -61,11 +56,45 @@ pub const ENV: &str = "NEOCHUMBY_COMPANION";
 /// How long connecting to the neochumbyd may take.
 const CONNECT: Duration = Duration::from_secs(10);
 
-/// The relay's tags (see the module's docs).
-pub const OPEN: u8 = b'o';
-pub const ERROR: u8 = b'e';
-pub const DATA: u8 = b'd';
-pub const CLOSED: u8 = b'c';
+/// A message between an app and the session about its companion: on the
+/// socket, a tag byte, a u32 big-endian length and that many bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Relay {
+    /// `o`: the app's: open the companion, closing any open already. The
+    /// session's: it is open.
+    Open,
+    /// `e`, the session's: it can't be opened, and why, for a person.
+    Refused(String),
+    /// `d`, either way: one frame for, or from, the companion.
+    Data(Vec<u8>),
+    /// `c`, the session's: the companion has gone; the app's: close it.
+    Closed,
+}
+
+impl Relay {
+    fn parts(&self) -> (u8, &[u8]) {
+        match self {
+            Relay::Open => (b'o', &[]),
+            Relay::Refused(why) => (b'e', why.as_bytes()),
+            Relay::Data(frame) => (b'd', frame),
+            Relay::Closed => (b'c', &[]),
+        }
+    }
+
+    /// Both ends are one build's, so anything else is an error.
+    fn from_parts(tag: u8, body: &[u8]) -> io::Result<Relay> {
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why);
+        match (tag, body) {
+            (b'o', []) => Ok(Relay::Open),
+            (b'e', why) => {
+                String::from_utf8(why.to_vec()).map(Relay::Refused).map_err(|_| bad("a refusal that isn't UTF-8"))
+            }
+            (b'd', frame) => Ok(Relay::Data(frame.to_vec())),
+            (b'c', []) => Ok(Relay::Closed),
+            _ => Err(bad("not a companion message")),
+        }
+    }
+}
 
 /// An app's companion, as neochumbyd knows it (apps/<app> in the tree).
 /// Made only by [`companion!`](crate::companion!).
@@ -99,21 +128,22 @@ enum Inner {
 /// itself, with the key, if not.
 pub fn open(companion: Companion) -> io::Result<Link> {
     if let Some(mut sock) = handed_over() {
-        write(&mut sock, OPEN, &[])?;
+        write(&mut sock, &Relay::Open)?;
         // Whatever came of a link opened before is read past.
         let mut inbox = Inbox::default();
         loop {
             match inbox.next(&mut sock)? {
                 None => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the session has gone")),
-                Some((OPEN, _)) => return Ok(Link(Inner::Relayed(sock, inbox))),
-                Some((ERROR, why)) => return Err(io::Error::other(String::from_utf8_lossy(&why).into_owned())),
-                Some(_) => {}
+                Some(Relay::Open) => return Ok(Link(Inner::Relayed(sock, inbox))),
+                Some(Relay::Refused(why)) => return Err(io::Error::other(why)),
+                Some(Relay::Data(_) | Relay::Closed) => {}
             }
         }
     }
     let p = conf::paired().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not paired"))?;
     let me = Identity::from_secret(&p.secret)?;
-    connect(companion.app, &p, &me).map(|s| Link(Inner::Direct(Box::new(s))))
+    let app = companion.app.parse().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    connect(app, &p, &me).map(|s| Link(Inner::Direct(Box::new(s))))
 }
 
 impl Link {
@@ -121,7 +151,7 @@ impl Link {
     /// [`MAX_FRAME`](neochumby_proto::frame::MAX_FRAME) bytes.
     pub fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         match &mut self.0 {
-            Inner::Relayed(sock, _) => write(sock, DATA, frame),
+            Inner::Relayed(sock, _) => write(sock, &Relay::Data(frame.to_vec())),
             Inner::Direct(s) => s.send(&Msg::Data(frame.to_vec())),
         }
     }
@@ -131,9 +161,9 @@ impl Link {
         match &mut self.0 {
             Inner::Relayed(sock, inbox) => loop {
                 match inbox.next(sock)? {
-                    None | Some((CLOSED, _)) => return Ok(None),
-                    Some((DATA, f)) => return Ok(Some(f)),
-                    Some(_) => {}
+                    None | Some(Relay::Closed) => return Ok(None),
+                    Some(Relay::Data(f)) => return Ok(Some(f)),
+                    Some(Relay::Open | Relay::Refused(_)) => {}
                 }
             },
             Inner::Direct(s) => loop {
@@ -156,9 +186,9 @@ impl Link {
                 sock.set_read_timeout(Some(t))?;
                 let r = loop {
                     match inbox.next(sock) {
-                        Ok(None | Some((CLOSED, _))) => break Err(gone()),
-                        Ok(Some((DATA, f))) => break Ok(Some(f)),
-                        Ok(Some(_)) => {}
+                        Ok(None | Some(Relay::Closed)) => break Err(gone()),
+                        Ok(Some(Relay::Data(f))) => break Ok(Some(f)),
+                        Ok(Some(Relay::Open | Relay::Refused(_))) => {}
                         // What has come of a message waits in the inbox.
                         Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                             break Ok(None);
@@ -218,7 +248,7 @@ impl<C: Channel> Typed<C> {
 impl Drop for Link {
     fn drop(&mut self) {
         if let Inner::Relayed(sock, _) = &mut self.0 {
-            let _ = write(sock, CLOSED, &[]);
+            let _ = write(sock, &Relay::Closed);
         }
     }
 }
@@ -236,10 +266,9 @@ fn handed_over() -> Option<UnixStream> {
 /// Connects to the paired neochumbyd, checks its key against the one
 /// pinned in `p`, and opens `app`'s companion on it. For the session, and
 /// for an app run by hand.
-pub fn connect(app: &str, p: &Paired, me: &Identity) -> io::Result<Session> {
-    let server_key = unhex_key(&p.server_key)?;
-    let stream = crate::line::connect(&p.server, p.api_port, CONNECT)?;
-    let mut s = Session::connect(stream, me, &server_key)?;
+pub fn connect(app: Name, p: &Paired, me: &Identity) -> io::Result<Session> {
+    let stream = crate::line::connect(&p.server, p.api_port.get(), CONNECT)?;
+    let mut s = Session::connect(stream, me, &p.server_key)?;
     // The settings are the session's business, not the app's.
     version::hello(&mut s, conf::name(), CONNECT).map_err(|e| match e.kind() {
         io::ErrorKind::PermissionDenied => {
@@ -247,20 +276,20 @@ pub fn connect(app: &str, p: &Paired, me: &Identity) -> io::Result<Session> {
         }
         _ => e,
     })?;
-    s.send(&Msg::Open { app: app.into() })?;
+    s.send(&Msg::Open { app })?;
     Ok(s)
 }
 
 /// Writes one relay message.
-pub fn write(w: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
-    if body.len() > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too long"));
-    }
-    let mut m = Vec::with_capacity(5 + body.len());
-    m.push(tag);
-    m.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    m.extend_from_slice(body);
-    w.write_all(&m)
+pub fn write(w: &mut impl Write, m: &Relay) -> io::Result<()> {
+    let too_long = || io::Error::new(io::ErrorKind::InvalidInput, "frame too long");
+    let (tag, body) = m.parts();
+    let len = u32::try_from(body.len()).ok().filter(|_| body.len() <= MAX_FRAME).ok_or_else(too_long)?;
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    w.write_all(&out)
 }
 
 /// Relay messages as they come off a stream, which may hand them over in
@@ -274,7 +303,7 @@ impl Inbox {
     /// The next message; None at the end of the stream. A stream that
     /// doesn't wait fails with [`io::ErrorKind::WouldBlock`] if a whole one
     /// hasn't come, keeping what has for the next call.
-    pub fn next(&mut self, r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    pub fn next(&mut self, r: &mut impl Read) -> io::Result<Option<Relay>> {
         loop {
             if let Some(m) = self.take()? {
                 return Ok(Some(m));
@@ -289,7 +318,7 @@ impl Inbox {
         }
     }
 
-    fn take(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+    fn take(&mut self) -> io::Result<Option<Relay>> {
         let Some((&tag, rest)) = self.buf.split_first() else { return Ok(None) };
         let Some(len) = rest.first_chunk::<4>() else { return Ok(None) };
         let n = u32::from_be_bytes(*len) as usize;
@@ -299,9 +328,9 @@ impl Inbox {
         if self.buf.len() < 5 + n {
             return Ok(None);
         }
-        let body = self.buf[5..5 + n].to_vec();
+        let m = Relay::from_parts(tag, &self.buf[5..5 + n]);
         self.buf.drain(..5 + n);
-        Ok(Some((tag, body)))
+        m.map(Some)
     }
 }
 
@@ -312,11 +341,15 @@ mod tests {
     #[test]
     fn messages_come_whole_however_the_stream_cuts_them() {
         let mut bytes = Vec::new();
-        write(&mut bytes, DATA, b"hello").unwrap();
-        write(&mut bytes, CLOSED, &[]).unwrap();
+        let all = [Relay::Open, Relay::Refused("not paired".into()), Relay::Data(b"hello".to_vec()), Relay::Closed];
+        for m in &all {
+            write(&mut bytes, m).unwrap();
+        }
+        assert_eq!(&bytes[..5], b"o\0\0\0\0");
         let (mut r, mut inbox) = (Trickle(&bytes), Inbox::default());
-        assert_eq!(inbox.next(&mut r).unwrap(), Some((DATA, b"hello".to_vec())));
-        assert_eq!(inbox.next(&mut r).unwrap(), Some((CLOSED, vec![])));
+        for m in all {
+            assert_eq!(inbox.next(&mut r).unwrap(), Some(m));
+        }
         assert_eq!(inbox.next(&mut r).unwrap(), None);
     }
 
@@ -334,9 +367,17 @@ mod tests {
 
     #[test]
     fn a_long_frame_is_refused() {
-        assert!(write(&mut Vec::new(), DATA, &vec![0; MAX_FRAME + 1]).is_err());
-        let mut bytes = vec![DATA];
+        assert!(write(&mut Vec::new(), &Relay::Data(vec![0; MAX_FRAME + 1])).is_err());
+        let mut bytes = vec![b'd'];
         bytes.extend_from_slice(&(MAX_FRAME as u32 + 1).to_be_bytes());
         assert!(Inbox::default().next(&mut &bytes[..]).is_err());
+    }
+
+    #[test]
+    fn what_is_no_message_is_refused() {
+        for bytes in [&b"x\0\0\0\0"[..], b"o\0\0\0\x01a", b"c\0\0\0\x01a", b"e\0\0\0\x01\xff"] {
+            let e = Inbox::default().next(&mut &bytes[..]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bytes:?}");
+        }
     }
 }

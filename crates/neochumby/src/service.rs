@@ -34,6 +34,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 
+use neochumby_proto::Name;
 use neochumby_sys::{fd, net, process};
 
 /// The uids, comma-separated, of the frontends the owner approved for the
@@ -122,8 +123,8 @@ impl AsFd for Listener {
 }
 
 /// The app this one is an approved frontend for, if the session said so.
-pub fn frontend_of() -> Option<String> {
-    std::env::var(FRONTEND_ENV).ok().filter(|a| neochumby_proto::valid_name(a))
+pub fn frontend_of() -> Option<Name> {
+    std::env::var(FRONTEND_ENV).ok()?.parse().ok()
 }
 
 /// Connects to `app`'s service: this app's own, or the one it's an

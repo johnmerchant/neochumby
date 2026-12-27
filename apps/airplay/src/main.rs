@@ -42,7 +42,7 @@ use neochumby::session::{Notice, Pipe};
 use neochumby_airplay::hub::Hub;
 use neochumby_airplay_proto::frontend::{ToFrontend, ToService};
 use neochumby_airplay_proto::receiver::{Receiver, ToChumby, ToReceiver};
-use neochumby_airplay_proto::{APP, Control, Play, Reader, decode, frame};
+use neochumby_airplay_proto::{APP, Control, Play, Reader, Received, decode, frame};
 use neochumby_proto::frame as frames;
 use neochumby_sys::fd;
 
@@ -171,7 +171,9 @@ impl Frontend {
         let mut out = Vec::new();
         loop {
             match self.reader.next::<ToService>(&mut self.sock) {
-                Ok(Some(ToService::Control(c))) => out.push(c),
+                Ok(Some(Received::Message(ToService::Control(c)))) => out.push(c),
+                // A newer frontend's.
+                Ok(Some(Received::Unknown)) => {}
                 Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(out),
                 Err(e) => return Err(e),
@@ -327,7 +329,7 @@ impl Service {
                 if began
                     && !self.paused
                     && let Some(p) = self.pipe.as_mut()
-                    && !p.try_send(&neochumby::session::Request::Open(APP.into()).line())
+                    && !p.try_send(&neochumby::session::Request::Open(APP.parse().expect("a name")).line())
                 {
                     eprintln!("neochumby-airplay: couldn't ask the session to open {APP}");
                 }

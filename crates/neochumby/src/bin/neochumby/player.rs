@@ -61,15 +61,15 @@ mod tests {
         let mut apps = vec![app("doom", false), player("jazz"), player("radio"), player("somafm")];
         let name = |a: Option<&App>| a.map(|a| a.name.clone());
 
-        assert_eq!(name(choose(&apps, Some(("settings", "radio")))), Some("radio".into()));
-        assert_eq!(name(choose(&apps, None)), Some("somafm".into()));
+        assert_eq!(name(choose(&apps, Some(("settings", "radio")))), Some("radio".parse().unwrap()));
+        assert_eq!(name(choose(&apps, None)), Some("somafm".parse().unwrap()));
         // Refused: not a player, or not here; the default instead.
         assert_eq!(eligible(&apps, "doom").err(), Some("its manifest doesn't say player = true"));
         assert_eq!(eligible(&apps, "gone").err(), Some("no such app here"));
-        assert_eq!(name(choose(&apps, Some(("settings", "doom")))), Some("somafm".into()));
+        assert_eq!(name(choose(&apps, Some(("settings", "doom")))), Some("somafm".parse().unwrap()));
         // Without somafm: the first player by name.
         apps[3].player = false;
-        assert_eq!(name(choose(&apps, Some(("settings", "gone")))), Some("jazz".into()));
+        assert_eq!(name(choose(&apps, Some(("settings", "gone")))), Some("jazz".parse().unwrap()));
         // One that can't be opened, here or at all, is passed over.
         apps[1].needs = Needs::Required;
         assert_eq!(eligible(&apps, "jazz").err(), Some("it needs a paired neochumbyd"));

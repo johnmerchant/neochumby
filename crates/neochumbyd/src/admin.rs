@@ -46,15 +46,107 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use neochumby_proto::Name;
+
+use crate::catalog::chumby::parse_code;
 use crate::state::State;
 
 /// The longest request line.
 const MAX_LINE: usize = 1024;
 
-/// The commands that change something, and so need the owner's token
-/// (their last word), with how many words each takes.
-const CHANGES: &[(&str, usize)] =
-    &[("approve", 3), ("refuse", 3), ("forget", 3), ("set", 4), ("install", 4), ("uninstall", 3), ("auto-update", 3)];
+/// A request, understood. Its words are checked no further than a type here
+/// says: a code's request, a setting and a spec are each checked by what
+/// acts on them.
+enum Command<'a> {
+    Paired,
+    Requests,
+    AutoUpdates,
+    /// Whether the token that comes with it is the owner's.
+    Check,
+    Decide {
+        code: &'a str,
+        yes: bool,
+    },
+    Forget(Name),
+    Set {
+        name: Name,
+        key: &'a str,
+        value: &'a str,
+    },
+    Install {
+        spec: &'a str,
+        asks: &'a str,
+    },
+    Uninstall {
+        app: &'a str,
+    },
+    SetAutoUpdates(bool),
+}
+
+/// Why a request wasn't done.
+#[derive(Debug)]
+enum Refusal {
+    /// Its token isn't the owner's: answered slowly.
+    WrongToken,
+    Other(String),
+}
+
+impl From<String> for Refusal {
+    fn from(e: String) -> Refusal {
+        Refusal::Other(e)
+    }
+}
+
+impl From<io::Error> for Refusal {
+    fn from(e: io::Error) -> Refusal {
+        Refusal::Other(e.to_string())
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Refusal::WrongToken => f.write_str("wrong token"),
+            Refusal::Other(e) => f.write_str(&e.replace('\n', " ")),
+        }
+    }
+}
+
+/// Every command's name, to tell one given wrong words from one there
+/// isn't.
+const COMMANDS: &[&str] =
+    &["paired", "requests", "check", "approve", "refuse", "forget", "set", "install", "uninstall", "auto-update"];
+
+impl<'a> Command<'a> {
+    /// The command in `line`, and the token it comes with: every command
+    /// but the three that only read has one.
+    fn parse(line: &'a str) -> Result<(Command<'a>, Option<&'a str>), String> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let named = |n: &str| n.parse::<Name>().map_err(|e| format!("{n}: {e}"));
+        Ok(match words[..] {
+            ["paired"] => (Command::Paired, None),
+            ["requests"] => (Command::Requests, None),
+            ["auto-update"] => (Command::AutoUpdates, None),
+            ["check", token] => (Command::Check, Some(token)),
+            [cmd @ ("approve" | "refuse"), code, token] if parse_code(code).is_some() => {
+                (Command::Decide { code, yes: cmd == "approve" }, Some(token))
+            }
+            ["approve" | "refuse", _, _] => return Err("not a request's code".into()),
+            ["forget", name, token] => (Command::Forget(named(name)?), Some(token)),
+            ["set", name, setting, token] => {
+                let (key, value) = setting.split_once('=').ok_or("set NAME KEY=VALUE TOKEN")?;
+                (Command::Set { name: named(name)?, key, value }, Some(token))
+            }
+            ["install", spec, asks, token] => (Command::Install { spec, asks }, Some(token)),
+            ["uninstall", app, token] => (Command::Uninstall { app }, Some(token)),
+            ["auto-update", "on", token] => (Command::SetAutoUpdates(true), Some(token)),
+            ["auto-update", "off", token] => (Command::SetAutoUpdates(false), Some(token)),
+            ["auto-update", _, _] => return Err("auto-update [on|off TOKEN]".into()),
+            [cmd, ..] if COMMANDS.contains(&cmd) => return Err(format!("{cmd}: wrong number of words")),
+            _ => return Err("unknown command".into()),
+        })
+    }
+}
 
 /// Sends `line` as the command line, over a connected pair whose other end
 /// this process answers: the answer's data lines and the word after `ok`
@@ -100,61 +192,54 @@ fn answer_on(state: &State, conn: UnixStream) -> io::Result<()> {
             out.write_all(b"error line too long\n")?;
             return Ok(());
         }
-        let answer = request(state, line.trim_end_matches(['\n', '\r']));
-        if answer.ends_with("error wrong token\n") {
+        let answer = answer(state, line.trim_end_matches(['\n', '\r']));
+        if matches!(answer, Err(Refusal::WrongToken)) {
             std::thread::sleep(Duration::from_secs(1));
         }
-        out.write_all(answer.as_bytes())?;
+        out.write_all(text(answer).as_bytes())?;
     }
 }
 
-/// The answer to one request, every line of it.
+/// An answer as it is sent, every line of it.
+fn text(answer: Result<String, Refusal>) -> String {
+    answer.unwrap_or_else(|e| format!("error {e}\n"))
+}
+
+/// The answer to one request, as it is sent.
+#[cfg(test)]
 pub fn request(state: &State, line: &str) -> String {
-    let words: Vec<&str> = line.split(' ').collect();
-    match answer(state, &words) {
-        Ok(a) => a,
-        Err(e) => format!("error {}\n", e.to_string().replace('\n', " ")),
-    }
+    text(answer(state, line))
 }
 
-fn answer(state: &State, words: &[&str]) -> io::Result<String> {
-    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_string());
-    match words {
-        ["paired"] => {
+fn answer(state: &State, line: &str) -> Result<String, Refusal> {
+    let (command, token) = Command::parse(line)?;
+    if token.is_some_and(|t| !state.is_owner_token(t)) {
+        eprintln!("neochumbyd: admin: {}: wrong token", line.split(' ').next().unwrap_or_default());
+        return Err(Refusal::WrongToken);
+    }
+    let ok = || Ok("ok\n".to_string());
+    match command {
+        Command::Check => ok(),
+        Command::Paired => {
             let mut out = String::new();
             for (name, key) in state.pairs()? {
-                out.push_str(&format!("paired {name} {key}"));
-                for (k, v) in state.config(&name) {
-                    out.push_str(&format!(" {k}={v}"));
-                }
-                out.push('\n');
+                let settings: String = state.settings(&name).to_string().lines().map(|l| format!(" {l}")).collect();
+                out.push_str(&format!("paired {name} {key}{settings}\n"));
             }
             Ok(out + "ok\n")
         }
-        ["check", token] => {
-            if !state.is_owner_token(token) {
-                return Err(bad("wrong token"));
-            }
-            Ok("ok\n".into())
-        }
-        ["requests"] => {
+        Command::Requests => {
             let mut out = String::new();
             for r in crate::catalog::chumby::requests(state.dir()) {
                 out.push_str(&format!("request {} {} {}\n", r.code, r.chumby, r.what.replace('\n', " ")));
             }
             Ok(out + "ok\n")
         }
-        ["auto-update"] => Ok(format!("ok {}\n", if crate::catalog::auto_updates(state.dir()) { "on" } else { "off" })),
-        [cmd, ..] if CHANGES.iter().any(|&(c, n)| c == *cmd && n != words.len()) => {
-            Err(bad(&format!("{cmd}: wrong number of words")))
+        Command::AutoUpdates => {
+            Ok(format!("ok {}\n", if crate::catalog::auto_updates(state.dir()) { "on" } else { "off" }))
         }
-        [cmd, .., token] if CHANGES.iter().any(|&(c, _)| c == *cmd) && !state.is_owner_token(token) => {
-            eprintln!("neochumbyd: admin: {cmd}: wrong token");
-            Err(bad("wrong token"))
-        }
-        [cmd @ ("approve" | "refuse"), code, _] if crate::catalog::chumby::parse_code(code).is_some() => {
-            let yes = *cmd == "approve";
-            let r = crate::catalog::chumby::decide(state.dir(), code, yes).map_err(io::Error::other)?;
+        Command::Decide { code, yes } => {
+            let r = crate::catalog::chumby::decide(state.dir(), code, yes)?;
             eprintln!(
                 "neochumbyd: admin: {} {}: {} asked to {}",
                 if yes { "approved" } else { "refused" },
@@ -165,37 +250,30 @@ fn answer(state: &State, words: &[&str]) -> io::Result<String> {
             let summary: String = r.summary.lines().map(|l| format!("summary {}\n", l.trim_start())).collect();
             Ok(format!("{summary}ok {}\n", r.chumby))
         }
-        ["forget", name, _] => {
-            state.forget(name)?;
+        Command::Forget(name) => {
+            state.forget(&name)?;
             eprintln!("neochumbyd: admin: forgot {name}");
-            Ok("ok\n".into())
+            ok()
         }
-        ["install", spec, asks, _] => {
-            let mut out = String::new();
-            let lines = crate::catalog::admin_install(state.dir(), spec, asks).map_err(io::Error::other)?;
-            let (app, summary) = lines.split_last().ok_or_else(|| io::Error::other("nothing installed"))?;
-            for l in summary {
-                out.push_str(&format!("{l}\n"));
-            }
-            Ok(format!("{out}ok {app}\n"))
+        Command::Install { spec, asks } => {
+            let lines = crate::catalog::admin_install(state.dir(), spec, asks)?;
+            let (app, summary) = lines.split_last().ok_or_else(|| "nothing installed".to_string())?;
+            let summary: String = summary.iter().map(|l| format!("{l}\n")).collect();
+            Ok(format!("{summary}ok {app}\n"))
         }
-        ["uninstall", app, _] => {
-            crate::catalog::admin_uninstall(state.dir(), app).map_err(io::Error::other)?;
-            Ok("ok\n".into())
+        Command::Uninstall { app } => {
+            crate::catalog::admin_uninstall(state.dir(), app)?;
+            ok()
         }
-        ["auto-update", on @ ("on" | "off"), _] => {
-            crate::catalog::set_auto_updates(state.dir(), *on == "on")?;
-            Ok("ok\n".into())
+        Command::SetAutoUpdates(on) => {
+            crate::catalog::set_auto_updates(state.dir(), on)?;
+            ok()
         }
-        ["auto-update", ..] => Err(bad("auto-update [on|off TOKEN]")),
-        ["set", name, setting, _] => {
-            let (key, value) = setting.split_once('=').ok_or_else(|| bad("set NAME KEY=VALUE TOKEN"))?;
-            state.set(name, key, value)?;
+        Command::Set { name, key, value } => {
+            state.set(&name, key, value)?;
             eprintln!("neochumbyd: admin: {name}: {key}={value}");
-            Ok("ok\n".into())
+            ok()
         }
-        ["paired" | "requests" | "check", ..] => Err(bad(&format!("{}: wrong number of words", words[0]))),
-        _ => Err(bad("unknown command")),
     }
 }
 
@@ -204,7 +282,6 @@ mod tests {
     use super::*;
     use neochumby_proto::Identity;
 
-    use neochumby_proto::hex;
     use neochumby_proto::settings::key::{DEV, START};
 
     fn temp_state(what: &str) -> (std::path::PathBuf, State) {
@@ -218,13 +295,14 @@ mod tests {
         let (dir, st) = temp_state("requests");
         let token = st.owner_token().unwrap();
         let key = Identity::generate().unwrap().public();
-        st.add("kitchen", &key, false).unwrap();
+        st.add(&"kitchen".parse().unwrap(), &key, false).unwrap();
         assert_eq!(request(&st, "check nope"), "error wrong token\n");
         assert_eq!(request(&st, &format!("check {token}")), "ok\n");
         // A code for pairing means nothing now, with the token or without.
         let pairing = "0100-0000-0000-0000-0000-0000-0000-0000";
-        assert!(request(&st, &format!("approve {pairing} {token}")).starts_with("error unknown command"));
-        assert!(request(&st, &format!("refuse {pairing} {token}")).starts_with("error unknown command"));
+        for cmd in ["approve", "refuse"] {
+            assert_eq!(request(&st, &format!("{cmd} {pairing} {token}")), "error not a request's code\n");
+        }
         assert_eq!(request(&st, "pending"), "error unknown command\n");
         assert_eq!(request(&st, &format!("replace {pairing} {token}")), "error unknown command\n");
 
@@ -232,9 +310,9 @@ mod tests {
         assert_eq!(request(&st, &format!("set kitchen {START}=wx")), "error set: wrong number of words\n");
         assert_eq!(request(&st, &format!("set kitchen {START}=wx nope")), "error wrong token\n");
         assert_eq!(request(&st, &format!("set kitchen {DEV}=on nope")), "error wrong token\n");
-        assert_eq!(request(&st, "paired"), format!("paired kitchen {}\nok\n", hex(&key)));
+        assert_eq!(request(&st, "paired"), format!("paired kitchen {}\nok\n", key));
         assert_eq!(request(&st, &format!("set kitchen {START}=wx {token}")), "ok\n");
-        assert_eq!(request(&st, "paired"), format!("paired kitchen {} {START}=wx\nok\n", hex(&key)));
+        assert_eq!(request(&st, "paired"), format!("paired kitchen {} {START}=wx\nok\n", key));
         assert!(
             request(&st, &format!("set kitchen {START}=No.App {token}"))
                 .starts_with(&format!("error {START} names an app"))
@@ -242,6 +320,7 @@ mod tests {
         assert_eq!(request(&st, &format!("set kitchen {START} {token}")), "error set NAME KEY=VALUE TOKEN\n");
         assert!(request(&st, &format!("set kitchen {START}=a!b {token}")).starts_with("error"));
         assert!(request(&st, &format!("set lounge {START}=wx {token}")).starts_with("error no Chumby"));
+        assert!(request(&st, &format!("forget Kitchen! {token}")).starts_with("error Kitchen!: a name is"));
 
         assert_eq!(request(&st, "forget kitchen"), "error forget: wrong number of words\n");
         assert_eq!(request(&st, "forget kitchen nope"), "error wrong token\n");

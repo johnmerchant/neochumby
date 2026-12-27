@@ -48,8 +48,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use neochumby_proto::dev::{MAX_HOLD_MS, ShotIn, clean_line};
-use neochumby_proto::{Msg, Session, valid_name};
+use neochumby_proto::dev::{Input, ShotIn, clean_line};
+use neochumby_proto::{Msg, Name, Session, version};
 
 use crate::api::Api;
 use crate::png;
@@ -76,19 +76,19 @@ fn invalid(what: impl ToString) -> io::Error {
 /// the old link ends.
 #[derive(Default)]
 pub struct Links {
-    current: Mutex<HashMap<String, u64>>,
+    current: Mutex<HashMap<Name, u64>>,
     next: Mutex<u64>,
 }
 
 impl Links {
-    fn begin(&self, name: &str) -> u64 {
+    fn begin(&self, name: &Name) -> u64 {
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
         *next += 1;
-        self.current.lock().unwrap_or_else(|e| e.into_inner()).insert(name.into(), *next);
+        self.current.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), *next);
         *next
     }
 
-    fn current(&self, name: &str, id: u64) -> bool {
+    fn current(&self, name: &Name, id: u64) -> bool {
         self.current.lock().unwrap_or_else(|e| e.into_inner()).get(name) == Some(&id)
     }
 }
@@ -101,7 +101,7 @@ pub struct LogStore {
     keep: usize,
 }
 
-fn log_path(state_dir: &Path, name: &str) -> PathBuf {
+fn log_path(state_dir: &Path, name: &Name) -> PathBuf {
     state_dir.join("logs").join(name)
 }
 
@@ -110,10 +110,7 @@ fn old_path(path: &Path) -> PathBuf {
 }
 
 impl LogStore {
-    pub fn open(state_dir: &Path, name: &str, keep: usize) -> io::Result<LogStore> {
-        if !valid_name(name) {
-            return Err(invalid("not a Chumby's name"));
-        }
+    pub fn open(state_dir: &Path, name: &Name, keep: usize) -> io::Result<LogStore> {
         let path = log_path(state_dir, name);
         std::fs::create_dir_all(path.parent().expect("in logs/"))?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -146,7 +143,7 @@ impl LogStore {
 }
 
 /// A Chumby's log as kept, oldest first.
-pub fn read_log(state_dir: &Path, name: &str) -> io::Result<Vec<u8>> {
+pub fn read_log(state_dir: &Path, name: &Name) -> io::Result<Vec<u8>> {
     let path = log_path(state_dir, name);
     let mut out = std::fs::read(old_path(&path)).unwrap_or_default();
     match File::open(&path) {
@@ -159,7 +156,7 @@ pub fn read_log(state_dir: &Path, name: &str) -> io::Result<Vec<u8>> {
 
 /// Prints a Chumby's log, then what's added to it, until `stop` says so;
 /// across rotations.
-pub fn follow(state_dir: &Path, name: &str, out: &mut impl Write, stop: impl Fn() -> bool) -> io::Result<()> {
+pub fn follow(state_dir: &Path, name: &Name, out: &mut impl Write, stop: impl Fn() -> bool) -> io::Result<()> {
     let path = log_path(state_dir, name);
     let mut f: Option<File> = None;
     if let Ok(old) = std::fs::read(old_path(&path)) {
@@ -220,7 +217,7 @@ impl RateLimit {
     }
 }
 
-fn requests(state_dir: &Path, name: &str) -> PathBuf {
+fn requests(state_dir: &Path, name: &Name) -> PathBuf {
     state_dir.join("dev").join(name)
 }
 
@@ -231,7 +228,7 @@ fn take(path: &Path) -> bool {
 
 /// Runs the developer link for paired Chumby `name` until either side
 /// goes, the Chumby is no longer paired, or another link of its takes over.
-pub fn run(api: &Api, name: &str, mut s: Session) -> io::Result<()> {
+pub fn run(api: &Api, name: &Name, mut s: Session) -> io::Result<()> {
     let id = api.links.begin(name);
     let mut log = LogStore::open(&api.state_dir, name, LOG_LINES)?;
     let asks = requests(&api.state_dir, name);
@@ -243,7 +240,7 @@ pub fn run(api: &Api, name: &str, mut s: Session) -> io::Result<()> {
     let mut input: Option<Instant> = None;
     log.append(&format!("-- neochumbyd: {name} connected, protocol version {}", s.version()))?;
 
-    while api.links.current(name, id) && api.state.paired(s.peer()).as_deref() == Some(name) {
+    while api.links.current(name, id) && api.state.paired(s.peer()).as_ref() == Some(name) {
         match s.recv_timeout(TICK)? {
             None => {}
             Some(Msg::Log(lines)) => {
@@ -259,12 +256,16 @@ pub fn run(api: &Api, name: &str, mut s: Session) -> io::Result<()> {
                     log.append(&l)?;
                 }
             }
-            Some(Msg::Screen { width, height }) => match shot.take() {
-                Some((at, None)) => match ShotIn::new(width, height) {
-                    Some(screen) => shot = Some((at, Some(screen))),
+            Some(Msg::Screen(size)) => match shot.take() {
+                Some((at, None)) => match size.map(|s| ShotIn::new(s).ok_or(s)) {
+                    Some(Ok(screen)) => shot = Some((at, Some(screen))),
+                    Some(Err(s)) => {
+                        let why = format!("{name}'s screen is too big ({}x{})", s.width, s.height);
+                        std::fs::write(asks.join("shot.err"), why)?;
+                    }
                     None => {
-                        let why = format!("{name} sent no screen ({width}x{height}); its log may say why");
-                        std::fs::write(asks.join("shot.err"), &why)?;
+                        let why = format!("{name} sent no screen; its log may say why");
+                        std::fs::write(asks.join("shot.err"), why)?;
                     }
                 },
                 _ => return Err(invalid("a screen not asked for")),
@@ -276,19 +277,18 @@ pub fn run(api: &Api, name: &str, mut s: Session) -> io::Result<()> {
                 screen.add(&d).map_err(invalid)?;
                 if let Some(px) = screen.done() {
                     let tmp = asks.join("shot.png.new");
-                    std::fs::write(&tmp, png::rgb565_le(screen.width, screen.height, px))?;
+                    std::fs::write(&tmp, png::rgb565_le(screen.size.width.get(), screen.size.height.get(), px))?;
                     std::fs::rename(tmp, asks.join("shot.png"))?;
                     shot = None;
                 }
             }
-            Some(Msg::Done { ok, why }) => {
+            Some(Msg::Done(r)) => {
                 if input.take().is_none() {
                     return Err(invalid("an answer to nothing asked"));
                 }
-                if ok {
-                    std::fs::write(asks.join("input.done"), "")?;
-                } else {
-                    std::fs::write(asks.join("input.err"), format!("{name}: {}", clean_line(&why)))?;
+                match r {
+                    Ok(()) => std::fs::write(asks.join("input.done"), "")?,
+                    Err(why) => std::fs::write(asks.join("input.err"), format!("{name}: {}", clean_line(&why)))?,
                 }
             }
             // A newer Chumby's, that this neochumbyd may ignore.
@@ -311,23 +311,18 @@ pub fn run(api: &Api, name: &str, mut s: Session) -> io::Result<()> {
             match parse_input(&line) {
                 Err(e) => std::fs::write(asks.join("input.err"), e)?,
                 Ok(_) if !settings.dev => std::fs::write(asks.join("input.err"), input_off(name))?,
-                Ok(m) => {
-                    log.append(&format!("-- neochumbyd: {}", line.trim()))?;
+                Ok(i) => {
+                    log.append(&format!("-- neochumbyd: {}", input_line(i).trim()))?;
                     // What the Chumby goes by: its settings as they are now.
-                    s.send(&Msg::Config(settings.to_pairs()))?;
-                    s.send(&m)?;
-                    let hold = if let Msg::Tap { hold_ms, .. } = m { hold_ms } else { 0 };
-                    input = Some(Instant::now() + Duration::from_millis(hold.into()) + INPUT_ANSWER);
+                    s.send(&version::config(settings))?;
+                    s.send(&Msg::Input(i))?;
+                    input = Some(Instant::now() + held(i) + INPUT_ANSWER);
                 }
             }
         }
         if take(&asks.join("sync")) {
             log.append("-- neochumbyd: a sync round asked")?;
-            if Msg::SyncNow.since().is_some_and(|since| s.version() >= since) {
-                s.send(&Msg::SyncNow)?;
-            } else if sync_started(&api.state_dir, name) {
-                sync_answer(&api.state_dir, name, false, "its session is too old to be asked; it syncs each minute");
-            }
+            s.send(&Msg::SyncNow)?;
         }
         if take(&asks.join("restart")) {
             log.append("-- neochumbyd: restart asked")?;
@@ -344,7 +339,7 @@ pub fn run(api: &Api, name: &str, mut s: Session) -> io::Result<()> {
 /// Asks `name`'s session to restart, through the daemon: fails if the
 /// daemon hasn't passed it on within `wait`, as when the Chumby isn't
 /// connected.
-pub fn restart(state_dir: &Path, name: &str, wait: Duration) -> io::Result<()> {
+pub fn restart(state_dir: &Path, name: &Name, wait: Duration) -> io::Result<()> {
     let asks = requests(state_dir, name);
     std::fs::create_dir_all(&asks)?;
     let ask = asks.join("restart");
@@ -369,7 +364,7 @@ const SYNC_BEGINS: Duration = Duration::from_secs(180);
 const SYNC_ENDS: Duration = Duration::from_secs(3600);
 
 /// What a `neochumbyd sync` found.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Synced {
     /// The live set is the tree: how, in words.
     Done(String),
@@ -381,11 +376,11 @@ pub enum Synced {
 /// end. Only a round that begins after this asks can answer: one already
 /// running may have scanned an older tree, so this waits for it, and the
 /// receiver, asked, starts the next as soon as it ends.
-pub fn sync(state_dir: &Path, name: &str, wait: Duration) -> io::Result<Synced> {
+pub fn sync(state_dir: &Path, name: &Name, wait: Duration) -> io::Result<Synced> {
     sync_within(state_dir, name, wait, SYNC_BEGINS)
 }
 
-fn sync_within(state_dir: &Path, name: &str, wait: Duration, begins: Duration) -> io::Result<Synced> {
+fn sync_within(state_dir: &Path, name: &Name, wait: Duration, begins: Duration) -> io::Result<Synced> {
     let asks = requests(state_dir, name);
     std::fs::create_dir_all(&asks)?;
     let (ask, begun, answer) = (asks.join("sync"), asks.join("sync.asked"), asks.join("sync.answer"));
@@ -419,14 +414,7 @@ fn sync_within(state_dir: &Path, name: &str, wait: Duration, begins: Duration) -
     loop {
         if let Ok(text) = std::fs::read_to_string(&answer) {
             let _ = std::fs::remove_file(&answer);
-            return match text.split_once(' ') {
-                Some(("ok", what)) => Ok(Synced::Done(what.to_string())),
-                Some((_, what)) => match what.strip_prefix(neochumby_proto::dev::NEEDS_RESTART) {
-                    Some(why) => Ok(Synced::NeedsRestart(why.to_string())),
-                    None => Err(io::Error::other(what.to_string())),
-                },
-                None => Err(io::Error::other(text)),
-            };
+            return parse_answer(&text).map_err(io::Error::other);
         }
         if Instant::now() > deadline {
             return Err(io::Error::other(format!("{name}'s round didn't end in time")));
@@ -449,7 +437,7 @@ impl Drop for RoundRuns {
 
 /// A round starts for `name`. Not knowing is no reason to refuse it: a
 /// `neochumbyd sync` just gives up on the wait sooner.
-pub fn round_runs(state_dir: &Path, name: &str) -> RoundRuns {
+pub fn round_runs(state_dir: &Path, name: &Name) -> RoundRuns {
     let asks = requests(state_dir, name);
     let _ = std::fs::create_dir_all(&asks);
     let running = asks.join(ROUND_RUNNING);
@@ -467,22 +455,42 @@ pub fn no_rounds_run(state_dir: &Path) {
 }
 
 /// A round begins for `name`: whether `neochumbyd sync` waits on this one.
-pub fn sync_started(state_dir: &Path, name: &str) -> bool {
+pub fn sync_started(state_dir: &Path, name: &Name) -> bool {
     take(&requests(state_dir, name).join("sync.asked"))
 }
 
+/// How a round ended, in dev/<name>/sync.answer: `ok`, `restart` or
+/// `failed`, then the words for it.
+fn answer_line(how: &Result<Synced, String>) -> String {
+    let (word, what) = match how {
+        Ok(Synced::Done(what)) => ("ok", what),
+        Ok(Synced::NeedsRestart(why)) => ("restart", why),
+        Err(why) => ("failed", why),
+    };
+    format!("{word} {}", clean_line(what))
+}
+
+/// What an [`answer_line`] says.
+fn parse_answer(line: &str) -> Result<Synced, String> {
+    match line.split_once(' ') {
+        Some(("ok", what)) => Ok(Synced::Done(what.into())),
+        Some(("restart", why)) => Ok(Synced::NeedsRestart(why.into())),
+        Some(("failed", why)) => Err(why.into()),
+        _ => Err(format!("not a round's answer: {}", clean_line(line))),
+    }
+}
+
 /// Tells a waiting `neochumbyd sync` how its round ended.
-pub fn sync_answer(state_dir: &Path, name: &str, ok: bool, what: &str) {
+pub fn sync_answer(state_dir: &Path, name: &Name, how: &Result<Synced, String>) {
     let asks = requests(state_dir, name);
     let tmp = asks.join("sync.answer.new");
-    let text = format!("{} {}", if ok { "ok" } else { "failed" }, clean_line(what));
-    if std::fs::write(&tmp, text).is_ok() {
+    if std::fs::write(&tmp, answer_line(how)).is_ok() {
         let _ = std::fs::rename(tmp, asks.join("sync.answer"));
     }
 }
 
 /// Why a Chumby not set `dev=on` takes no input.
-pub fn input_off(name: &str) -> String {
+pub fn input_off(name: &Name) -> String {
     format!(
         "{name} takes no taps or button presses from here: its owner turns that on with `neochumbyd set {name} dev=on` (and off with `dev=`)"
     )
@@ -490,42 +498,39 @@ pub fn input_off(name: &str) -> String {
 
 /// A tap or a button as the commands ask for it in dev/<name>/input:
 /// `tap X Y HOLD_MS`, `button down`, `button up`.
-pub fn input_line(m: &Msg) -> Option<String> {
-    match m {
-        Msg::Tap { x, y, hold_ms } => Some(format!("tap {x} {y} {hold_ms}\n")),
-        Msg::Button { down } => Some(format!("button {}\n", if *down { "down" } else { "up" })),
-        _ => None,
+pub fn input_line(i: Input) -> String {
+    match i {
+        Input::Tap { x, y, hold } => format!("tap {x} {y} {}\n", hold.ms()),
+        Input::Button { down: true } => "button down\n".into(),
+        Input::Button { down: false } => "button up\n".into(),
     }
 }
 
-/// The message an [`input_line`] asks for.
-pub fn parse_input(line: &str) -> Result<Msg, String> {
+/// What an [`input_line`] asks for.
+pub fn parse_input(line: &str) -> Result<Input, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
     let n = |s: &str| s.parse::<u16>().map_err(|_| format!("not a number: {}", clean_line(s)));
     match w[..] {
-        ["tap", x, y, hold] => {
-            let hold_ms = n(hold)?;
-            if hold_ms > MAX_HOLD_MS {
-                return Err(format!("a hold is at most {MAX_HOLD_MS} ms"));
-            }
-            Ok(Msg::Tap { x: n(x)?, y: n(y)?, hold_ms })
-        }
-        ["button", "down"] => Ok(Msg::Button { down: true }),
-        ["button", "up"] => Ok(Msg::Button { down: false }),
+        ["tap", x, y, hold] => Ok(Input::Tap { x: n(x)?, y: n(y)?, hold: n(hold)?.try_into()? }),
+        ["button", "down"] => Ok(Input::Button { down: true }),
+        ["button", "up"] => Ok(Input::Button { down: false }),
         _ => Err(format!("not a tap or a button: {}", clean_line(line.trim()))),
     }
 }
 
-/// Asks `name` for a tap or a button (`m`) through the daemon, and waits
+/// How long the Chumby is at it before it can answer.
+fn held(i: Input) -> Duration {
+    match i {
+        Input::Tap { hold, .. } => Duration::from_millis(hold.ms().into()),
+        Input::Button { .. } => Duration::ZERO,
+    }
+}
+
+/// Asks `name` for a tap or a button (`i`) through the daemon, and waits
 /// for the Chumby to say it's done. Fails if the daemon hasn't passed it on
 /// within `wait`, the Chumby says why not, or it hasn't answered in time.
 /// One at a time: fails if another is waiting.
-pub fn input(state_dir: &Path, name: &str, m: &Msg, wait: Duration) -> io::Result<()> {
-    let line = input_line(m).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a tap or a button"))?;
-    let hold = match m {
-        Msg::Tap { hold_ms, .. } => Duration::from_millis((*hold_ms).into()),
-        _ => Duration::ZERO,
-    };
+pub fn input(state_dir: &Path, name: &Name, i: Input, wait: Duration) -> io::Result<()> {
     let asks = requests(state_dir, name);
     std::fs::create_dir_all(&asks)?;
     let (done, err, ask) = (asks.join("input.done"), asks.join("input.err"), asks.join("input"));
@@ -534,7 +539,7 @@ pub fn input(state_dir: &Path, name: &str, m: &Msg, wait: Duration) -> io::Resul
     // Written aside and linked into place, so the daemon never reads half
     // of it, and a request already waiting isn't replaced.
     let tmp = asks.join(format!("input.{}", std::process::id()));
-    std::fs::write(&tmp, line)?;
+    std::fs::write(&tmp, input_line(i))?;
     let linked = std::fs::hard_link(&tmp, &ask);
     let _ = std::fs::remove_file(&tmp);
     match linked {
@@ -556,14 +561,14 @@ pub fn input(state_dir: &Path, name: &str, m: &Msg, wait: Duration) -> io::Resul
             let _ = std::fs::remove_file(&ask);
             return Err(not_connected(name));
         }
-        if start.elapsed() > wait + hold + INPUT_ANSWER + Duration::from_secs(1) {
+        if start.elapsed() > wait + held(i) + INPUT_ANSWER + Duration::from_secs(1) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer from {name}")));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-fn not_connected(name: &str) -> io::Error {
+fn not_connected(name: &Name) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
         format!("{name} isn't connected (is neochumbyd serving, and is {name}'s session running and this recent?)"),
@@ -571,14 +576,14 @@ fn not_connected(name: &str) -> io::Error {
 }
 
 /// `name`'s screen, as a PNG at `out`, through the daemon: [`shot_png`].
-pub fn shot(state_dir: &Path, name: &str, out: &Path, wait: Duration) -> io::Result<()> {
+pub fn shot(state_dir: &Path, name: &Name, out: &Path, wait: Duration) -> io::Result<()> {
     std::fs::write(out, shot_png(state_dir, name, wait)?)
 }
 
 /// `name`'s screen, as a PNG, through the daemon. Fails if the daemon
 /// hasn't passed the request on within `wait`, or no screen has come
 /// within `wait` and [`SHOT_TIMEOUT`].
-pub fn shot_png(state_dir: &Path, name: &str, wait: Duration) -> io::Result<Vec<u8>> {
+pub fn shot_png(state_dir: &Path, name: &Name, wait: Duration) -> io::Result<Vec<u8>> {
     let asks = requests(state_dir, name);
     std::fs::create_dir_all(&asks)?;
     let (png, err) = (asks.join("shot.png"), asks.join("shot.err"));
@@ -610,6 +615,16 @@ pub fn shot_png(state_dir: &Path, name: &str, wait: Duration) -> io::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neochumby_proto::dev::MAX_HOLD_MS;
+    use neochumby_proto::{ScreenSize, Settings};
+
+    fn den() -> Name {
+        "den".parse().unwrap()
+    }
+
+    fn tap(x: u16, y: u16, ms: u16) -> Input {
+        Input::Tap { x, y, hold: ms.try_into().unwrap() }
+    }
 
     fn dir(test: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("neochumbyd-dev-{test}-{}", std::process::id()));
@@ -625,21 +640,21 @@ mod tests {
     #[test]
     fn the_log_is_bounded_and_rotated() {
         let d = dir("rotate");
-        let mut log = LogStore::open(&d, "den", 10).unwrap();
+        let mut log = LogStore::open(&d, &den(), 10).unwrap();
         for i in 0..23 {
             log.append(&format!("line {i}")).unwrap();
         }
         // Never more than 10 kept: the last 5 rotated out, and 3 since.
-        let kept = lines(&read_log(&d, "den").unwrap());
+        let kept = lines(&read_log(&d, &den()).unwrap());
         assert_eq!(kept, (15..23).map(|i| format!("line {i}")).collect::<Vec<_>>());
         drop(log);
 
         // Opened again, it counts what's there.
-        let mut log = LogStore::open(&d, "den", 10).unwrap();
+        let mut log = LogStore::open(&d, &den(), 10).unwrap();
         log.append("again").unwrap();
         log.append("\x1b[2Jcleared?").unwrap();
         log.append(&"x".repeat(5000)).unwrap();
-        let kept = lines(&read_log(&d, "den").unwrap());
+        let kept = lines(&read_log(&d, &den()).unwrap());
         assert_eq!(kept.len(), 6);
         assert_eq!(kept[4], "?[2Jcleared?");
         assert!(kept[5].len() <= neochumby_proto::dev::MAX_LINE);
@@ -647,24 +662,23 @@ mod tests {
         for _ in 0..1000 {
             log.append(&"y".repeat(5000)).unwrap();
         }
-        assert!(read_log(&d, "den").unwrap().len() <= 10 * (neochumby_proto::dev::MAX_LINE + 1));
+        assert!(read_log(&d, &den()).unwrap().len() <= 10 * (neochumby_proto::dev::MAX_LINE + 1));
 
-        assert!(LogStore::open(&d, "../den", 10).is_err());
-        assert!(read_log(&d, "nobody").is_err());
+        assert!(read_log(&d, &"nobody".parse().unwrap()).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn following_survives_rotation() {
         let d = dir("follow");
-        let mut log = LogStore::open(&d, "den", 4).unwrap();
+        let mut log = LogStore::open(&d, &den(), 4).unwrap();
         log.append("a").unwrap();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let d2 = d.clone();
         let flag = done.clone();
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
-            follow(&d2, "den", &mut out, || flag.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
+            follow(&d2, &den(), &mut out, || flag.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
             out
         });
         for l in ["b", "c", "d", "e"] {
@@ -696,18 +710,18 @@ mod tests {
     #[test]
     fn asking_an_absent_chumby_fails_and_leaves_nothing() {
         let d = dir("absent");
-        let e = restart(&d, "den", Duration::from_millis(200)).unwrap_err();
+        let e = restart(&d, &den(), Duration::from_millis(200)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotConnected);
         assert!(!d.join("dev/den/restart").exists());
-        let e = shot(&d, "den", &d.join("out.png"), Duration::from_millis(200)).unwrap_err();
+        let e = shot(&d, &den(), &d.join("out.png"), Duration::from_millis(200)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotConnected);
         assert!(!d.join("dev/den/shot").exists());
-        let e = input(&d, "den", &Msg::Button { down: true }, Duration::from_millis(200)).unwrap_err();
+        let e = input(&d, &den(), Input::Button { down: true }, Duration::from_millis(200)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotConnected);
         assert!(!d.join("dev/den/input").exists());
         // One at a time.
         std::fs::write(d.join("dev/den/input"), "button up\n").unwrap();
-        let e = input(&d, "den", &Msg::Button { down: true }, Duration::from_millis(200)).unwrap_err();
+        let e = input(&d, &den(), Input::Button { down: true }, Duration::from_millis(200)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(d.join("dev/den/input")).unwrap(), "button up\n");
         std::fs::remove_dir_all(&d).unwrap();
@@ -715,18 +729,23 @@ mod tests {
 
     #[test]
     fn input_requests_round_trip() {
-        for m in [
-            Msg::Tap { x: 0, y: 0, hold_ms: 0 },
-            Msg::Tap { x: 319, y: 239, hold_ms: MAX_HOLD_MS },
-            Msg::Button { down: true },
-            Msg::Button { down: false },
-        ] {
-            assert_eq!(parse_input(&input_line(&m).unwrap()), Ok(m));
+        for i in [tap(0, 0, 0), tap(319, 239, MAX_HOLD_MS), Input::Button { down: true }, Input::Button { down: false }]
+        {
+            assert_eq!(parse_input(&input_line(i)), Ok(i));
         }
         for bad in ["", "tap 1 2", "tap 1 2 3 4", "tap -1 2 3", "tap 1 2 10001", "button", "button left", "shot"] {
             assert!(parse_input(bad).is_err(), "{bad}");
         }
-        assert!(input_line(&Msg::Shot).is_none());
+    }
+
+    #[test]
+    fn sync_answers_round_trip() {
+        for how in [Ok(Synced::Done("a b".into())), Ok(Synced::NeedsRestart("c".into())), Err("d: e".to_string())] {
+            assert_eq!(parse_answer(&answer_line(&how)), how);
+        }
+        for bad in ["", "ok", "done x"] {
+            assert!(parse_answer(bad).unwrap_err().contains("not a round's answer"), "{bad}");
+        }
     }
 
     /// A round running when `neochumbyd sync` asks can take longer than a
@@ -734,11 +753,11 @@ mod tests {
     #[test]
     fn sync_waits_out_a_round_already_running() {
         let d = dir("sync-running");
-        let asks = requests(&d, "den");
+        let asks = requests(&d, &den());
         let begins = Duration::from_millis(200);
         let asked = |d: &Path| {
             let d = d.to_path_buf();
-            std::thread::spawn(move || sync_within(&d, "den", Duration::from_secs(5), begins))
+            std::thread::spawn(move || sync_within(&d, &den(), Duration::from_secs(5), begins))
         };
         let taken = || {
             while !asks.join("sync").exists() {
@@ -747,15 +766,15 @@ mod tests {
             assert!(take(&asks.join("sync")));
         };
 
-        let running = round_runs(&d, "den");
+        let running = round_runs(&d, &den());
         let waiting = asked(&d);
         taken();
         std::thread::sleep(begins * 4);
         assert!(!waiting.is_finished(), "gave up while a round was running");
         assert!(asks.join("sync.asked").exists(), "the round running doesn't answer");
         drop(running);
-        assert!(sync_started(&d, "den"), "the next one does");
-        sync_answer(&d, "den", true, "up to date");
+        assert!(sync_started(&d, &den()), "the next one does");
+        sync_answer(&d, &den(), &Ok(Synced::Done("up to date".into())));
         assert_eq!(waiting.join().unwrap().unwrap(), Synced::Done("up to date".into()));
 
         // With none running, and none beginning: as before.
@@ -765,7 +784,7 @@ mod tests {
         assert!(e.to_string().contains("didn't start a round"), "{e}");
 
         // One a killed neochumbyd left says nothing to the next.
-        std::mem::forget(round_runs(&d, "den"));
+        std::mem::forget(round_runs(&d, &den()));
         no_rounds_run(&d);
         assert!(!asks.join(ROUND_RUNNING).exists());
     }
@@ -777,8 +796,8 @@ mod tests {
         use std::net::{TcpListener, TcpStream};
         use std::sync::Arc;
 
+        use neochumby_proto::Identity;
         use neochumby_proto::dev::shot_chunks;
-        use neochumby_proto::{Identity, hex};
 
         use crate::state::State;
 
@@ -787,7 +806,7 @@ mod tests {
         let identity = state.identity().unwrap();
         let server_key = identity.public();
         let chumby = Identity::generate().unwrap();
-        std::fs::write(d.join("paired").join(hex(&chumby.public())), "den\n").unwrap();
+        std::fs::write(d.join("paired").join(chumby.public().to_string()), "den\n").unwrap();
         let api = Api {
             state,
             identity,
@@ -802,7 +821,7 @@ mod tests {
         std::thread::spawn(move || crate::api::serve(l, Arc::new(api)));
 
         let mut s = Session::connect(TcpStream::connect(addr).unwrap(), &chumby, &server_key).unwrap();
-        neochumby_proto::version::hello(&mut s, "den".into(), Duration::from_secs(5)).unwrap();
+        neochumby_proto::version::hello(&mut s, den(), Duration::from_secs(5)).unwrap();
         s.send(&Msg::Dev).unwrap();
         s.send(&Msg::Log(vec!["neochumby: opening home".into(), "\x1b[2Jboo".into()])).unwrap();
         let next = |s: &mut Session| loop {
@@ -813,31 +832,31 @@ mod tests {
 
         // Sync: the command waits for a round that began after it asked.
         let state_dir = d.clone();
-        let asked = std::thread::spawn(move || sync(&state_dir, "den", Duration::from_secs(5)));
+        let asked = std::thread::spawn(move || sync(&state_dir, &den(), Duration::from_secs(5)));
         assert_eq!(next(&mut s), Msg::SyncNow);
-        assert!(sync_started(&d, "den"), "the round that begins answers");
-        assert!(!sync_started(&d, "den"), "and only that one");
-        sync_answer(&d, "den", true, "up to date");
+        assert!(sync_started(&d, &den()), "the round that begins answers");
+        assert!(!sync_started(&d, &den()), "and only that one");
+        sync_answer(&d, &den(), &Ok(Synced::Done("up to date".into())));
         assert_eq!(asked.join().unwrap().unwrap(), Synced::Done("up to date".into()));
         let state_dir = d.clone();
-        let asked = std::thread::spawn(move || sync(&state_dir, "den", Duration::from_secs(5)));
+        let asked = std::thread::spawn(move || sync(&state_dir, &den(), Duration::from_secs(5)));
         assert_eq!(next(&mut s), Msg::SyncNow);
-        assert!(sync_started(&d, "den"));
-        sync_answer(&d, "den", false, &format!("{}set a is running", neochumby_proto::dev::NEEDS_RESTART));
+        assert!(sync_started(&d, &den()));
+        sync_answer(&d, &den(), &Ok(Synced::NeedsRestart("set a is running".into())));
         assert_eq!(asked.join().unwrap().unwrap(), Synced::NeedsRestart("set a is running".into()));
 
         // Restart: the command returns once the daemon has asked.
         let state_dir = d.clone();
-        let asked = std::thread::spawn(move || restart(&state_dir, "den", Duration::from_secs(5)));
+        let asked = std::thread::spawn(move || restart(&state_dir, &den(), Duration::from_secs(5)));
         assert_eq!(next(&mut s), Msg::Restart);
         asked.join().unwrap().unwrap();
 
         // A screenshot: the Chumby sends its framebuffer in pieces.
         let (state_dir, out) = (d.clone(), d.join("den.png"));
-        let asked = std::thread::spawn(move || shot(&state_dir, "den", &out, Duration::from_secs(5)));
+        let asked = std::thread::spawn(move || shot(&state_dir, &den(), &out, Duration::from_secs(5)));
         assert_eq!(next(&mut s), Msg::Shot);
         let px: Vec<u8> = [0xf800u16, 0x001f].repeat(320 * 120).iter().flat_map(|p| p.to_le_bytes()).collect();
-        s.send(&Msg::Screen { width: 320, height: 240 }).unwrap();
+        s.send(&Msg::Screen(ScreenSize::new(320, 240))).unwrap();
         for (i, c) in shot_chunks(&px).enumerate() {
             s.send(&Msg::Data(c.to_vec())).unwrap();
             if i == 1 {
@@ -851,43 +870,48 @@ mod tests {
         assert_eq!(&raw[..6], [255, 0, 0, 0, 0, 255]);
 
         // Input, without dev=on: refused, and nothing reaches the Chumby.
-        let ask = |m: Msg| {
+        let ask = |i: Input| {
             let state_dir = d.clone();
-            std::thread::spawn(move || input(&state_dir, "den", &m, Duration::from_secs(5)))
+            std::thread::spawn(move || input(&state_dir, &den(), i, Duration::from_secs(5)))
         };
-        let e = ask(Msg::Tap { x: 10, y: 20, hold_ms: 0 }).join().unwrap().unwrap_err();
-        assert_eq!(e.to_string(), input_off("den"));
-        let e = ask(Msg::Button { down: true }).join().unwrap().unwrap_err();
-        assert_eq!(e.to_string(), input_off("den"));
+        let e = ask(tap(10, 20, 0)).join().unwrap().unwrap_err();
+        assert_eq!(e.to_string(), input_off(&den()));
+        let e = ask(Input::Button { down: true }).join().unwrap().unwrap_err();
+        assert_eq!(e.to_string(), input_off(&den()));
         assert_eq!(s.recv_timeout(Duration::from_millis(300)).unwrap(), None);
 
         // With it: the settings again, then the tap, answered once done.
-        State::open(d.clone()).unwrap().set("den", "dev", "on").unwrap();
-        let asked = ask(Msg::Tap { x: 10, y: 20, hold_ms: 100 });
-        let on = vec![("dev".to_string(), "on".to_string())];
-        assert_eq!(next(&mut s), Msg::Config(on.clone()));
-        assert_eq!(next(&mut s), Msg::Tap { x: 10, y: 20, hold_ms: 100 });
+        State::open(d.clone()).unwrap().set(&den(), "dev", "on").unwrap();
+        let asked = ask(tap(10, 20, 100));
+        let mut on = Settings::default();
+        on.dev = true;
+        let settings = |m: Msg| match m {
+            Msg::Config(c) => c.settings,
+            m => panic!("not its settings: {m:?}"),
+        };
+        assert_eq!(settings(next(&mut s)), on);
+        assert_eq!(next(&mut s), Msg::Input(tap(10, 20, 100)));
         assert!(!asked.is_finished());
-        s.send(&Msg::Done { ok: true, why: String::new() }).unwrap();
+        s.send(&Msg::Done(Ok(()))).unwrap();
         asked.join().unwrap().unwrap();
         // The button, and why it couldn't be pressed.
-        let asked = ask(Msg::Button { down: true });
-        assert_eq!(next(&mut s), Msg::Config(on));
-        assert_eq!(next(&mut s), Msg::Button { down: true });
-        s.send(&Msg::Done { ok: false, why: "game has the button\x1b[2J".into() }).unwrap();
+        let asked = ask(Input::Button { down: true });
+        assert_eq!(settings(next(&mut s)), on);
+        assert_eq!(next(&mut s), Msg::Input(Input::Button { down: true }));
+        s.send(&Msg::Done(Err("game has the button\x1b[2J".into()))).unwrap();
         assert_eq!(asked.join().unwrap().unwrap_err().to_string(), "den: game has the button?[2J");
         // Turned off again: refused once more.
-        State::open(d.clone()).unwrap().set("den", "dev", "").unwrap();
-        let e = ask(Msg::Button { down: false }).join().unwrap().unwrap_err();
-        assert_eq!(e.to_string(), input_off("den"));
+        State::open(d.clone()).unwrap().set(&den(), "dev", "").unwrap();
+        let e = ask(Input::Button { down: false }).join().unwrap().unwrap_err();
+        assert_eq!(e.to_string(), input_off(&den()));
         assert_eq!(s.recv_timeout(Duration::from_millis(300)).unwrap(), None);
 
         // What it logged, cleaned, after the daemon's own line.
-        let kept = lines(&read_log(&d, "den").unwrap());
+        let kept = lines(&read_log(&d, &den()).unwrap());
         assert_eq!(
             kept,
             [
-                "-- neochumbyd: den connected, protocol version 2",
+                "-- neochumbyd: den connected, protocol version 3",
                 "neochumby: opening home",
                 "?[2Jboo",
                 "-- neochumbyd: a sync round asked",

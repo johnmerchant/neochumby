@@ -16,7 +16,13 @@
 # Screenshots and the console go in OUT; the WAV, tens of megabytes, is
 # measured and dropped.
 #
-#   dev/emulate-airplay TREE STANDIN OUT
+#   dev/emulate-airplay TREE STANDIN OUT [FRONTEND]
+#
+# With FRONTEND, the directory of an app that is AirPlay's frontend and
+# draws AirPlay's own screen (apps/airplay/wasm's, as tools/tree lays it
+# out), the owner's settings approve it, and everything above is checked of
+# it in AIRPLAY's place. A wasm one must have connected to the service, and
+# then locked itself down.
 #
 # TREE from tools/tree with airplay; STANDIN, dev/airplay-standin built
 # for the Chumby (cargo build --release --target
@@ -24,9 +30,10 @@
 # it is: a copy gets the stand-in, and the settings say paired (with a
 # server nobody runs), so AirPlay, which needs a neochumbyd, starts.
 set -eu
-tree=${1:?usage: dev/emulate-airplay TREE STANDIN OUT}
-standin=${2:?usage: dev/emulate-airplay TREE STANDIN OUT}
-out=${3:?usage: dev/emulate-airplay TREE STANDIN OUT}
+tree=${1:?usage: dev/emulate-airplay TREE STANDIN OUT [FRONTEND]}
+standin=${2:?usage: dev/emulate-airplay TREE STANDIN OUT [FRONTEND]}
+out=${3:?usage: dev/emulate-airplay TREE STANDIN OUT [FRONTEND]}
+frontend=${4:-}
 dev=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -65,6 +72,17 @@ mkdir -p "$state/psp"
 printf 'server=127.0.0.1\nserver_key=%064d\n' 0 >"$state/psp/neochumby.conf"
 printf '%064d\n' 0 >"$state/psp/neochumby.key"
 
+# What the stream opens: AirPlay's own screen, or the approved frontend.
+front=airplay wasm=
+if [ -n "$frontend" ]; then
+  [ -f "$frontend/manifest" ] || fail "no app at $frontend"
+  front=$(basename "$frontend")
+  wasm=$(sed -n 's/^wasm=//p' "$frontend/manifest")
+  rm -rf "$state/tree/apps/$front"
+  cp -R "$frontend" "$state/tree/apps/$front"
+  echo "frontend_airplay=$front" >>"$state/psp/neochumby.conf"
+fi
+
 # Where to tap: AirPlay's screen in Spleen 6x12, 53 by 20 characters of 6
 # by 12 pixels (apps/airplay/src/screen.rs's layout): the buttons along
 # rows 17 to 19, nine wide from column 2, one apart; [x] at the top right.
@@ -85,8 +103,12 @@ emu wait log 'neochumby: opening home' $((100 * slow)) || fail "the session didn
 
 step "a stream begins: AIRPLAY opens over home"
 emu wait log 'airplay-standin: playing "Test Tone in A"' $((60 * slow)) || fail "the stand-in didn't play"
-emu wait log 'neochumby: opening airplay' $((30 * slow)) || fail "the stream didn't open AIRPLAY"
-emu wait log 'neochumby: airplay: a terminal' $((30 * slow)) || fail "AIRPLAY isn't in text mode"
+emu wait log "neochumby: opening $front" $((30 * slow)) || fail "the stream didn't open $front"
+emu wait log "neochumby: $front: a terminal" $((30 * slow)) || fail "$front isn't in text mode"
+if [ -n "$wasm" ]; then
+  emu wait log "neochumby-wasm: $front: connected to airplay's service" $((30 * slow)) || fail "$front has no connection"
+  emu wait log "neochumby-wasm: $front: locked down: .*seccomp" $((60 * slow)) || fail "$front isn't locked down"
+fi
 sleep $((3 * slow))
 emu shot "$out/1-playing.png"
 
@@ -139,4 +161,4 @@ print(f"{n // 2} frames recorded, {loud} samples louder than 1000")
 sys.exit(0 if loud > 44100 else 1)
 EOF
 fi
-echo "PASS: AirPlay in text mode ($backend)"
+echo "PASS: AirPlay in text mode, shown by $front ($backend)"

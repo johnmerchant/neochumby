@@ -107,9 +107,9 @@ fn out_of_bounds_traps() {
 
 #[test]
 fn a_forged_aot_is_refused() {
-    // A compiled module beside the bytecode, with no record, a record for
+    // A compiled module beside the bytecode, with a record for
     // another .wasm, or its own record and other bytes: the bytecode runs.
-    let dir = app("aot", "aot=app.aot\naot-key=sha256:00/wamr:0/x\naot-sha256=00\n", HELLO);
+    let dir = app("aot", &format!("aot=app.aot\naot-key=sha256:00/wamr:0/x\naot-sha256={}\n", "00".repeat(32)), HELLO);
     std::fs::write(dir.join("app.aot"), b"\0aot\x03\0\0\0native code").unwrap();
     let o = run(&dir);
     assert!(o.status.success(), "{}", stderr(&o));
@@ -142,8 +142,12 @@ fn memory_is_capped() {
 
 #[test]
 fn a_catalog_app_never_gets_system_terminal_root_or_network() {
-    for w in ["system", "terminal", "root", "network"] {
-        let o = run(&app(&format!("catalog-{w}"), &format!("source=catalog\naccess={w}\n"), HELLO));
+    for w in ["system", "terminal", "logs", "storage", "root", "network"] {
+        let o = run(&app(
+            &format!("catalog-{w}"),
+            &format!("source=catalog\ncrate=neochumby-hostile@1.0.0\naccess={w}\n"),
+            HELLO,
+        ));
         assert_eq!(o.status.code(), Some(2), "{w}");
         assert!(stderr(&o).contains(&format!("never granted \"{w}\"")), "{w}: {}", stderr(&o));
     }
@@ -193,7 +197,7 @@ fn the_runner_locks_itself_down_before_the_module_runs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_catalog_app_runs_only_under_seccomp_unless_trusted() {
-    let dir = app("catalog", "source=catalog\n", HELLO);
+    let dir = app("catalog", "source=catalog\ncrate=neochumby-hostile@1.0.0\n", HELLO);
     let o = run(&dir);
     if stderr(&o).contains("neither seccomp nor Landlock") {
         // A kernel without them: refused, unless trusted.

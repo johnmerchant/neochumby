@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use neochumby::apps::App;
 use neochumby::session::{Notice, Pipe, Request};
+use neochumby_proto::Name;
 
 use neochumby_sys::jail::Process;
 use neochumby_sys::process::{Signal, exited, kill_group};
@@ -65,7 +66,7 @@ struct Running {
     since: Instant,
     /// The app in front, if this service hasn't been told yet: its pipe
     /// was full. Only the latest is kept, and sent once there's room.
-    untold: Option<String>,
+    untold: Option<Name>,
 }
 
 struct Service<'a> {
@@ -125,7 +126,7 @@ impl<'a> Services<'a> {
     /// Starts each service that is due, with `front` as the app in front;
     /// takes in what the running ones asked for, and notes those that
     /// exited.
-    pub fn poll(&mut self, front: &str) -> Events<'a> {
+    pub fn poll(&mut self, front: &Name) -> Events<'a> {
         let mut ev = Events::default();
         for s in &mut self.list {
             let Some(r) = s.running.as_mut() else {
@@ -205,7 +206,7 @@ impl<'a> Services<'a> {
     }
 
     /// Tells each running service that `app` is now in front.
-    pub fn front(&mut self, app: &str) {
+    pub fn front(&mut self, app: &Name) {
         for s in self.list.iter_mut().filter(|s| !s.core) {
             if let Some(r) = s.running.as_mut() {
                 r.tell(s.app, app);
@@ -240,7 +241,7 @@ impl<'a> Services<'a> {
 }
 
 impl Service<'_> {
-    fn start(&mut self, root: &Path, storage: &Storage, player: Option<&str>, front: &str) {
+    fn start(&mut self, root: &Path, storage: &Storage, player: Option<&str>, front: &Name) {
         let mut launch = child::launch(self.app, self.exe, Role::Service, root);
         launch.player(player);
         if let Some(dir) = storage.dir(self.app, jail::owner(self.app)) {
@@ -272,14 +273,14 @@ impl Service<'_> {
 impl Running {
     /// Tells it `front` is in front, or keeps that for later if its pipe
     /// is full: the session never waits on a service.
-    fn tell(&mut self, service: &App, front: &str) {
-        if self.pipe.try_send(&Notice::Front(front.to_string()).line()) {
+    fn tell(&mut self, service: &App, front: &Name) {
+        if self.pipe.try_send(&Notice::Front(front.clone()).line()) {
             self.untold = None;
         } else {
             if self.untold.is_none() {
                 eprintln!("neochumby: service {} isn't reading its pipe; its notices wait", service.name);
             }
-            self.untold = Some(front.to_string());
+            self.untold = Some(front.clone());
         }
     }
 }

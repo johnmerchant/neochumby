@@ -58,14 +58,15 @@ pub use update::{auto_updates, log, set_auto_updates};
 pub use wamrc::Wamrc;
 
 use http::{Http, Sources};
+use neochumby_proto::manifest::Aot;
+use neochumby_proto::{Manifest, Name, Sha256};
 
 /// The commands this module runs.
 pub const COMMANDS: &[&str] = &["catalog", "install", "uninstall"];
 
-/// The hex sha256 of `bytes`.
-pub fn sha256(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+/// The sha256 of `bytes`.
+pub fn sha256(bytes: &[u8]) -> Sha256 {
+    Sha256::of(bytes)
 }
 
 /// Whether `bytes` are WebAssembly bytecode (its magic number, version 1).
@@ -208,7 +209,7 @@ pub fn main(command: &str, args: Vec<String>) -> ! {
             println!(
                 "installed {} as {}",
                 plan.spec,
-                tree.join("apps").join(a.last().unwrap_or(&plan.spec.app)).display()
+                tree.join("apps").join(a.last().map_or(plan.spec.app().as_str(), String::as_str)).display()
             );
         }
         ("uninstall", [app]) => {
@@ -276,12 +277,12 @@ pub fn admin_install(state: &Path, spec: &str, asks: &str) -> Result<Vec<String>
     plan.approve(&Approval { yes: true, access: Some(asks.into()) })?;
     plan.write(&ctx.tree, &state.join("scratch"))?;
     let what = match &plan.previous {
-        Some(p) => format!("updated from {} to {}", p.krate.rsplit_once('@').map_or("?", |(_, v)| v), spec.version),
+        Some(p) => format!("updated from {} to {}", p.release.version, spec.version),
         None => format!("installed {spec}"),
     };
-    log(state, &format!("apps/{}: {what} ({}), approved by the owner", spec.app, plan.meta.title));
+    log(state, &format!("apps/{}: {what} ({}), approved by the owner", spec.app(), plan.meta.title));
     let mut out: Vec<String> = plan.summary().lines().map(|l| format!("summary {}", l.trim_start())).collect();
-    out.push(spec.app.clone());
+    out.push(spec.app().to_string());
     Ok(out)
 }
 
@@ -289,7 +290,8 @@ pub fn admin_install(state: &Path, spec: &str, asks: &str) -> Result<Vec<String>
 /// token was checked.
 pub fn admin_uninstall(state: &Path, app: &str) -> Result<(), String> {
     let ctx = context(state)?;
-    let was = install::installed(&ctx.tree, app)?.map(|i| i.krate).unwrap_or_default();
+    let name: Name = app.parse().map_err(|_| format!("{app}: not an app's name"))?;
+    let was = install::installed(&ctx.tree, &name)?.map(|i| i.release.to_string()).unwrap_or_default();
     uninstall(&ctx.tree, app)?;
     log(state, &format!("apps/{app}: removed ({was}), approved by the owner"));
     Ok(())
@@ -359,31 +361,26 @@ pub fn recompile(tree: &Path, w: &Wamrc, scratch: &Path) {
 
 fn recompile_one(dir: &Path, w: &Wamrc, scratch: &Path) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
-    let Ok(m) = std::fs::read_to_string(dir.join("manifest")) else { return Ok(()) };
-    let get = |k: &str| m.lines().filter_map(|l| l.split_once('=')).find(|(key, _)| *key == k).map(|(_, v)| v);
-    if get("source") != Some("catalog") || get("wasm") != Some("app.wasm") {
+    let mut m = match Manifest::read(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        m => m.map_err(|e| format!("its manifest: {e}"))?,
+    };
+    if m.catalog.is_none() || m.wasm.as_ref().is_none_or(|w| w.as_str() != install::APP_WASM) {
         return Ok(());
     }
-    let wasm = std::fs::read(dir.join("app.wasm")).map_err(io)?;
+    let wasm = std::fs::read(dir.join(install::APP_WASM)).map_err(io)?;
     let key = w.key(&wasm);
-    let aot_ok = std::fs::read(dir.join("app.aot")).is_ok_and(|a| get("aot-sha256") == Some(&sha256(&a)));
-    if get("aot-key") == Some(&key) && aot_ok {
+    let aot_ok = |a: &Aot| a.key == key && std::fs::read(dir.join(&a.file)).is_ok_and(|b| sha256(&b) == a.sha256);
+    if m.aot.as_ref().is_some_and(aot_ok) {
         return Ok(());
     }
     let (aot, _) = w.compile(&wasm, scratch)?;
     let tmp = dir.join(format!(".app.aot.{}", unique()));
     std::fs::write(&tmp, &aot).map_err(io)?;
-    std::fs::rename(&tmp, dir.join("app.aot")).map_err(io)?;
-    let mut lines: Vec<String> = m
-        .lines()
-        .filter(|l| !["aot=", "aot-key=", "aot-sha256="].iter().any(|p| l.starts_with(p)))
-        .map(str::to_string)
-        .collect();
-    let at = lines.iter().position(|l| l.starts_with("wasm=")).map_or(lines.len(), |i| i + 1);
-    let new = ["aot=app.aot".to_string(), format!("aot-key={key}"), format!("aot-sha256={}", sha256(&aot))];
-    lines.splice(at..at, new);
+    std::fs::rename(&tmp, dir.join(install::APP_AOT)).map_err(io)?;
+    m.aot = Some(install::compiled(key, &aot));
     let tmp = dir.join(format!(".manifest.{}", unique()));
-    std::fs::write(&tmp, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(io)?;
+    std::fs::write(&tmp, m.to_string()).map_err(io)?;
     std::fs::rename(&tmp, dir.join("manifest")).map_err(io)?;
     eprintln!("neochumbyd: {}: compiled for WAMR {}", dir.display(), w.id);
     Ok(())

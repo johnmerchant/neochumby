@@ -15,9 +15,14 @@
 //! comes a page at a time ([`Ask::List`]), and its texts are cut short
 //! ([`MAX_DESCRIPTION`]).
 
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 
+use crate::Name;
 use crate::channel::Channel;
+use crate::manifest::{Access, Word};
 
 /// The channel: [`Ask`] to neochumbyd, [`Answer`] back.
 pub struct Catalog;
@@ -34,9 +39,127 @@ pub const COMPANION: &str = "neochumbyd:catalog";
 pub const PAGE: u32 = 32;
 /// The most characters of a description sent.
 pub const MAX_DESCRIPTION: usize = 160;
-/// The access words a catalog app is never granted: shown, if a crate
-/// asks for one, as refused.
-pub const NEVER: &[&str] = &["root", "system", "terminal", "logs", "network"];
+
+/// A catalog app's crate, `neochumby-<app>`, where `<app>` is its directory
+/// in the tree once installed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Krate(Name);
+
+impl Krate {
+    /// What its name starts with.
+    pub const PREFIX: &str = "neochumby-";
+
+    /// Its directory in the tree's apps/.
+    pub fn app(&self) -> &Name {
+        &self.0
+    }
+}
+
+impl FromStr for Krate {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Krate, String> {
+        // crates.io takes '-' and '_' for the same name.
+        s.strip_prefix(Krate::PREFIX)
+            .filter(|app| !app.contains('_'))
+            .and_then(|app| app.parse().ok())
+            .map(Krate)
+            .ok_or_else(|| format!("{s}: a catalog app's crate is {}<name>, its name a-z, 0-9 and -", Krate::PREFIX))
+    }
+}
+
+impl TryFrom<String> for Krate {
+    type Error = String;
+    fn try_from(s: String) -> Result<Krate, String> {
+        s.parse()
+    }
+}
+
+impl From<Krate> for String {
+    fn from(k: Krate) -> String {
+        k.to_string()
+    }
+}
+
+impl fmt::Display for Krate {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}{}", Krate::PREFIX, self.0)
+    }
+}
+
+/// A crate's version, as crates.io writes one (`1.2.0-beta.1`): a digit,
+/// then letters, digits, `.`, `-` and `+`, so also a safe part of a path
+/// or a URL.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Version(String);
+
+impl Version {
+    /// The longest.
+    pub const MAX: usize = 64;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Version {
+    type Error = String;
+    fn try_from(s: String) -> Result<Version, String> {
+        let ok = s.len() <= Version::MAX
+            && s.starts_with(|c: char| c.is_ascii_digit())
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
+        if ok { Ok(Version(s)) } else { Err(format!("{s}: not a version")) }
+    }
+}
+
+impl FromStr for Version {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Version, String> {
+        s.to_string().try_into()
+    }
+}
+
+impl From<Version> for String {
+    fn from(v: Version) -> String {
+        v.0
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One version of a catalog app, all there is to say which it is; written
+/// `neochumby-weather@1.2.0`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Release {
+    pub krate: Krate,
+    pub version: Version,
+}
+
+impl Release {
+    /// Its directory in the tree's apps/.
+    pub fn app(&self) -> &Name {
+        self.krate.app()
+    }
+}
+
+impl FromStr for Release {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Release, String> {
+        let (krate, version) = s.split_once('@').ok_or_else(|| format!("{s}: not NAME@VERSION"))?;
+        Ok(Release { krate: krate.parse()?, version: version.parse()? })
+    }
+}
+
+impl fmt::Display for Release {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}@{}", self.krate, self.version)
+    }
+}
 
 /// The app, to neochumbyd.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,14 +168,14 @@ pub enum Ask {
     List { from: u32 },
     /// One app's details: what it asks for, its size, how it would run.
     /// Looked up on the server if it hasn't been yet.
-    Details { krate: String, version: String },
+    Details(Release),
     /// Install this version, whose access and companion's hosts the owner
     /// has approved on the Chumby, exactly these. neochumbyd answers
     /// [`Answer::Waiting`] once it has checked it, then waits for the owner
     /// on the server.
-    Install { krate: String, version: String, access: Vec<String>, network: Vec<String> },
+    Install { release: Release, access: Access, network: Vec<String> },
     /// Remove the installed catalog app `app`; it too waits for the owner.
-    Remove { app: String },
+    Remove { app: Name },
     /// Take back the request waiting.
     Cancel,
 }
@@ -73,9 +196,9 @@ pub enum Answer {
     /// app list shows the tree's apps in (by directory), for saying where.
     /// `restarts`: always false now: its next sync brings the app, which
     /// the next restart runs. Kept so that the message's shape doesn't change.
-    Installed { app: String, title: String, home: Vec<String>, restarts: bool },
+    Installed { app: Name, title: String, home: Vec<Name>, restarts: bool },
     /// Removed from the tree.
-    Removed { app: String },
+    Removed { app: Name },
     /// Refused or failed, and why, in a sentence. The owner refusing, or
     /// the request lapsing, is one of these too.
     Failed(String),
@@ -100,14 +223,10 @@ pub struct Page {
 }
 
 /// One app in the listing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listing {
-    /// The crate, `neochumby-<app>`.
-    pub krate: String,
     /// Its newest version.
-    pub version: String,
-    /// Its directory in the tree, once installed.
-    pub app: String,
+    pub release: Release,
     /// Its title, once the server has looked it up; else empty.
     pub title: String,
     /// Its owners on crates.io, once looked up; else empty.
@@ -117,61 +236,110 @@ pub struct Listing {
     pub downloads: u64,
     pub recent_downloads: u64,
     pub stars: Option<u64>,
-    /// Signed (Some(true)) or not (Some(false), so it can't be installed),
-    /// once looked up; None before, or if something else stops it.
-    pub verified: Option<bool>,
-    /// Looked up, and it can't be installed (it asks for what is refused,
-    /// say).
-    pub refused: bool,
+    pub standing: Standing,
+}
+
+/// What a listing says of whether an app can be installed: its
+/// [`Verdict`], without the reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Standing {
+    /// The server hasn't looked it up yet.
+    NotLookedUp,
+    Signed,
+    Unsigned,
+    Refused,
+}
+
+/// Whether an app can be installed: only one that is signed, and that
+/// nothing else stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
+    /// It can: its modules' attestations verified, as built by `workflow`
+    /// (`.github/workflows/release.yml@refs/tags/v1.2.0`) in its
+    /// repository.
+    Signed { workflow: String },
+    /// It can't, as it isn't signed, or its signature couldn't be checked,
+    /// and why. Its author may sign it yet.
+    Unsigned { why: String },
+    /// It can't, signed or not, and why.
+    Refused {
+        why: String,
+        /// What it asks for that a catalog app never gets: words of
+        /// `access` ([`Word::never_for_catalog`]), or what isn't one.
+        asks: Vec<String>,
+    },
+}
+
+impl Verdict {
+    pub fn standing(&self) -> Standing {
+        match self {
+            Verdict::Signed { .. } => Standing::Signed,
+            Verdict::Unsigned { .. } => Standing::Unsigned,
+            Verdict::Refused { .. } => Standing::Refused,
+        }
+    }
 }
 
 /// One app's details, as found by fetching and checking it on the server.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Details {
-    pub krate: String,
-    pub version: String,
-    pub app: String,
+    pub release: Release,
+    pub verdict: Verdict,
     pub title: String,
     pub publisher: String,
     pub description: String,
     pub repository: String,
     pub downloads: u64,
-    /// Signed: its modules' attestations verified. One that isn't can't be
-    /// installed.
-    pub verified: bool,
-    /// Signed: which workflow built it ("built by .github/workflows/...
-    /// in https://github.com/..."); else why it isn't.
-    #[serde(default)]
-    pub build: String,
-    /// What it asks for that it may be granted, in its order.
-    pub access: Vec<String>,
-    /// What it asks for that a catalog app never gets ([`NEVER`], or any
-    /// word that isn't an access word): it can't be installed.
-    pub refused: Vec<String>,
+    /// What it asks for that it may be granted; the rest is its verdict's.
+    pub access: Access,
     /// Its companion's hosts, if it has a companion.
     pub network: Vec<String>,
     pub companion: bool,
-    /// Its `.wasm`, in bytes.
+    /// Its `.wasm`, in bytes; 0 if that isn't known.
     pub size: u64,
     /// Whether it would run compiled; else interpreted, slowly.
     pub compiled: bool,
     /// The version installed now, if any.
-    pub installed: Option<String>,
+    pub installed: Option<Version>,
     /// For an update: what it asks for that the installed version wasn't
     /// granted.
     pub more: Vec<String>,
-    /// Why it can't be installed, if it can't; else empty.
-    pub problem: String,
+}
+
+impl Details {
+    /// Those of `release`, with no more said of it than `verdict`.
+    pub fn new(release: Release, verdict: Verdict) -> Details {
+        Details {
+            release,
+            verdict,
+            title: String::new(),
+            publisher: String::new(),
+            description: String::new(),
+            repository: String::new(),
+            downloads: 0,
+            access: Access::NONE,
+            network: Vec::new(),
+            companion: false,
+            size: 0,
+            compiled: false,
+            installed: None,
+            more: Vec::new(),
+        }
+    }
+
+    /// Whether it can be installed: signed, and asking for nothing a
+    /// catalog app never gets.
+    pub fn installable(&self) -> bool {
+        matches!(self.verdict, Verdict::Signed { .. }) && !self.access.words().any(Word::never_for_catalog)
+    }
 }
 
 /// A catalog app in the tree.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installed {
-    pub app: String,
+    pub release: Release,
     pub title: String,
-    pub krate: String,
-    pub version: String,
-    pub access: Vec<String>,
+    pub access: Access,
 }
 
 /// `s` cut to at most `n` characters, with "..." if it was longer.
@@ -193,26 +361,18 @@ mod tests {
     #[test]
     fn a_full_page_fits_a_frame() {
         let long = "x".repeat(200);
+        let longest: Release = format!("neochumby-{}@{}", "a".repeat(32), "1".repeat(Version::MAX)).parse().unwrap();
         let l = Listing {
-            krate: format!("neochumby-{}", "a".repeat(54)),
-            version: "1.2.3-beta.4+build.5".into(),
-            app: "a".repeat(54),
+            release: longest.clone(),
             title: "T".repeat(32),
             publisher: cut(&long, 64),
             description: cut(&long, MAX_DESCRIPTION),
             downloads: u64::MAX,
             recent_downloads: u64::MAX,
             stars: Some(u64::MAX),
-            verified: Some(true),
-            refused: false,
+            standing: Standing::Signed,
         };
-        let installed = Installed {
-            app: "a".repeat(54),
-            title: "T".repeat(32),
-            krate: "k".repeat(64),
-            version: "1".repeat(64),
-            access: vec!["touch".into(); 4],
-        };
+        let installed = Installed { release: longest, title: "T".repeat(32), access: Word::ALL.into_iter().collect() };
         let page = Answer::Page(Page {
             fetched_at: 1,
             total: 2000,
@@ -222,6 +382,47 @@ mod tests {
             compiles: true,
         });
         assert!(channel::encode(&page).is_ok());
+    }
+
+    #[test]
+    fn a_release_is_a_catalog_crate_and_a_version() {
+        let r: Release = "neochumby-weather@1.2.0-beta.1+b5".parse().unwrap();
+        assert_eq!((r.app().as_str(), r.version.as_str()), ("weather", "1.2.0-beta.1+b5"));
+        assert_eq!(r.to_string().parse(), Ok(r.clone()));
+        assert_eq!(channel::decode::<Release>(&channel::encode(&r).unwrap()).unwrap(), r);
+        for bad in [
+            "neochumby-weather",
+            "weather@1.0.0",
+            "neochumby-@1.0.0",
+            "neochumby-Weather@1.0.0",
+            "neochumby-my_app@1.0.0",
+            "neochumby-weather@",
+            "neochumby-weather@latest",
+            "neochumby-weather@1.0.0/../x",
+            "neochumby-weather@1.0.0@2",
+        ] {
+            assert!(bad.parse::<Release>().is_err(), "{bad}");
+        }
+        // Nor does one come in over the wire.
+        for (krate, version) in [("weather", "1.0.0"), ("neochumby-../x", "1.0.0"), ("neochumby-weather", "../1")] {
+            assert!(channel::decode::<Release>(&channel::encode(&(krate, version)).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_what_is_signed_can_be_installed() {
+        let release: Release = "neochumby-weather@1.2.0".parse().unwrap();
+        let details = |v| Details::new(release.clone(), v);
+        let signed = Verdict::Signed { workflow: ".github/workflows/release.yml@refs/tags/v1.2.0".into() };
+        let unsigned = Verdict::Unsigned { why: "no attestation".into() };
+        let refused = Verdict::Refused { why: "it asks for root".into(), asks: vec!["root".into()] };
+        assert!(details(signed.clone()).installable());
+        assert!(!details(unsigned.clone()).installable());
+        assert!(!details(refused.clone()).installable());
+        let never = Details { access: Access::NONE.with(Word::Root), ..details(signed.clone()) };
+        assert!(!never.installable());
+        let standings = [signed, unsigned, refused].map(|v| v.standing());
+        assert_eq!(standings, [Standing::Signed, Standing::Unsigned, Standing::Refused]);
     }
 
     #[test]

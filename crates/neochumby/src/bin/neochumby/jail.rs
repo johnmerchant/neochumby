@@ -75,8 +75,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use neochumby::apps::{Access, App};
+use neochumby::apps::{Access, App, Word};
 use neochumby::input;
+use neochumby_proto::Name;
 use neochumby_sys::jail::{Jail, Limit, Process, User};
 
 /// Where each jail's root is mounted, in its own mount namespace.
@@ -152,7 +153,7 @@ pub enum Role {
 }
 
 /// The apps' names, in the tree's order, which gives their uids.
-static JAILS: OnceLock<Vec<String>> = OnceLock::new();
+static JAILS: OnceLock<Vec<Name>> = OnceLock::new();
 /// Whether the session has said that storage is executable on this
 /// kernel.
 static UNSEALED: std::sync::Once = std::sync::Once::new();
@@ -206,7 +207,7 @@ fn prepare() -> io::Result<()> {
 
 /// Whether `app` runs jailed.
 pub fn jailed(app: &App) -> bool {
-    JAILS.get().is_some() && !app.access.root
+    JAILS.get().is_some() && !app.access.has(Word::Root)
 }
 
 /// The number `app` runs as, jailed: its uid, and its group.
@@ -228,7 +229,7 @@ pub fn uid_of(apps: &[App], name: &str) -> Option<u32> {
     let app = apps.iter().find(|a| a.name == name)?;
     if JAILS.get().is_none() {
         None
-    } else if app.access.root {
+    } else if app.access.has(Word::Root) {
         Some(0)
     } else {
         number(app).ok()
@@ -238,7 +239,7 @@ pub fn uid_of(apps: &[App], name: &str) -> Option<u32> {
 /// The uid of `app`, if it runs jailed without `network`: one the session
 /// ends if it finds it with an internet socket.
 pub fn offline(app: &App) -> Option<u32> {
-    (jailed(app) && !app.access.network).then(|| number(app).ok()).flatten()
+    (jailed(app) && !app.access.has(Word::Network)).then(|| number(app).ok()).flatten()
 }
 
 /// The Chumby's logs, for `logs`: plain files only, none setuid or setgid
@@ -342,7 +343,7 @@ pub fn start(
     neochumby_sys::elf::check_app_dir(&app.dir, loader)?;
     let libraries = if dynamic { libraries(root)? } else { Vec::new() };
     let uid = if role == Role::Transition { TRANSITION_UID } else { number(app)? };
-    let a = if role == Role::Transition { Access::default() } else { app.access };
+    let a = if role == Role::Transition { Access::NONE } else { app.access };
     let front = role == Role::Front;
     let path = |p: &Path| {
         p.to_str().map(str::to_string).ok_or_else(|| io::Error::other(format!("{}: not UTF-8", p.display())))
@@ -365,10 +366,10 @@ pub fn start(
         let p = format!("/dev/{d}");
         j.device(&p, Path::new(&p), 0o666, 0, 0)?;
     }
-    if a.fb && front {
+    if a.has(Word::Fb) && front {
         j.device("/dev/fb0", Path::new("/dev/fb0"), 0o600, uid, uid)?;
     }
-    if a.touch && front {
+    if a.has(Word::Touch) && front {
         // At the same path, which the app is told (input::TOUCHSCREEN_ENV).
         let touch = input::touchscreen();
         j.device(&touch, Path::new(&touch), 0o600, uid, uid)?;
@@ -378,16 +379,16 @@ pub fn start(
         }
     }
     let mut groups = Vec::new();
-    if a.speaker {
+    if a.has(Word::Speaker) {
         j.device("/dev/dsp", Path::new("/dev/dsp"), 0o600, uid, uid)?;
         let handover = neochumby_sys::speaker::DIR;
         j.bind(Path::new(handover), handover)?;
         groups.push(SPEAKER_GID);
     }
-    if a.accel {
+    if a.has(Word::Accel) {
         j.device("/dev/accel", Path::new("/dev/accel"), 0o600, uid, uid)?;
     }
-    if a.system {
+    if a.has(Word::System) {
         j.kernel_fs("proc", "/proc")?;
         j.kernel_fs("sysfs", "/sys")?;
         if *ETC_ON_ROOTFS.get_or_init(|| on_rootfs("/etc")) {
@@ -398,7 +399,7 @@ pub fn start(
             j.bind(Path::new("/etc"), "/etc")?;
         }
     }
-    if a.terminal {
+    if a.has(Word::Terminal) {
         // The Chumby's own devpts (the only one this kernel has): another
         // uid's terminals are listed there but closed to this one.
         j.device("/dev/ptmx", Path::new("/dev/ptmx"), 0o666, 0, 0)?;
@@ -413,14 +414,14 @@ pub fn start(
         j.bind(s, &at)?;
         j.seal(s, &at)?;
     }
-    if a.logs {
+    if a.has(Word::Logs) {
         for f in logs() {
             if let Some(p) = f.to_str() {
                 j.bind(&f, p)?;
             }
         }
     }
-    if a.network && !a.system {
+    if a.has(Word::Network) && !a.has(Word::System) {
         for f in NAMES {
             if let Ok(c) = std::fs::read(f) {
                 j.file(f, c, 0o444, 0, 0)?;

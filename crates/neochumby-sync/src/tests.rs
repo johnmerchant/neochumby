@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::Instant;
 
-use neochumby_proto::{Identity, Msg, Session};
+use neochumby_proto::{Identity, Msg, Session, SyncDone};
 
 use crate::Timing;
 use crate::manifest::tests::entry;
@@ -45,7 +45,7 @@ fn server(mut s: Session, dir: PathBuf) -> std::thread::JoinHandle<Vec<Served>> 
                     out.push(serve::round(&mut s, live, &tree).unwrap());
                 }
                 // A round the Chumby can't start says why.
-                Ok(Msg::SyncDone { ok: false, .. }) => {}
+                Ok(Msg::SyncDone(SyncDone::Failed(_) | SyncDone::NeedsRestart(_))) => {}
                 _ => break,
             }
         }
@@ -133,7 +133,7 @@ fn rounds_end_to_end() {
     let sent: Vec<(usize, bool)> = served
         .iter()
         .filter_map(|s| match s {
-            Served::Sent { files, ok, .. } => Some((*files, *ok)),
+            Served::Sent { files, done, .. } => Some((*files, matches!(done, SyncDone::Live(_)))),
             Served::UpToDate | Served::Refused(_) => None,
         })
         .collect();
@@ -183,7 +183,7 @@ fn a_bad_server_changes_nothing_live() {
         assert!(round(&mut c, &st, T).is_err(), "{what}");
         drop(c);
         let said = t.join().unwrap();
-        assert!(matches!(said, Some(Msg::SyncDone { ok: false, .. }) | None), "{what}: {said:?}");
+        assert!(matches!(said, Some(Msg::SyncDone(SyncDone::Failed(_))) | None), "{what}: {said:?}");
         assert_eq!(st.live().unwrap(), (Set::A, good.clone()), "{what}");
         assert_eq!(fs::read(st.set_dir(Set::A).join("neochumby")).unwrap(), b"session");
     }
@@ -233,7 +233,7 @@ fn a_dropped_round_resumes() {
     let o = round(&mut c, &st, T).unwrap();
     assert_eq!(o, Outcome::Flipped { to: Set::A, files: 3, received: 2, bytes: 500_007 });
     drop(c);
-    assert!(matches!(served.join().unwrap()[..], [Served::Sent { files: 2, ok: true, .. }]));
+    assert!(matches!(served.join().unwrap()[..], [Served::Sent { files: 2, done: SyncDone::Live(_), .. }]));
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -293,15 +293,16 @@ fn progress_before_done() {
     put(&tree, "neochumby", b"session");
     let (srv, mut c) = sessions();
     let served = server(srv, tree.clone());
-    c.send(&Msg::SyncHave { live: [0; 32] }).unwrap();
+    c.send(&Msg::SyncHave { live: None }).unwrap();
     assert_eq!(c.recv().unwrap(), Msg::SyncWant);
     c.send(&Msg::SyncManifest { entries: vec![], last: true }).unwrap();
     while c.recv().unwrap() != Msg::SyncEnd {}
     for done in [1, 2] {
         c.send(&Msg::SyncProgress { done, total: 2 }).unwrap();
     }
-    c.send(&Msg::SyncDone { ok: true, detail: "fine".into() }).unwrap();
+    let done = SyncDone::Live("fine".into());
+    c.send(&Msg::SyncDone(done.clone())).unwrap();
     drop(c);
-    assert_eq!(served.join().unwrap(), [Served::Sent { files: 1, bytes: 7, ok: true, detail: "fine".into() }]);
+    assert_eq!(served.join().unwrap(), [Served::Sent { files: 1, bytes: 7, done }]);
     fs::remove_dir_all(&root).unwrap();
 }

@@ -16,7 +16,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use neochumby_proto::settings::key::START;
-use neochumby_proto::{Identity, Msg, Session, hex};
+use neochumby_proto::{Identity, Msg, Name, PublicKey, Session, VERSION};
 use neochumby_sys::process::{self, Signal};
 
 fn main() -> ExitCode {
@@ -207,7 +207,7 @@ fn end_to_end() {
         (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
     let chumby = Identity::generate().unwrap();
-    let key = hex(&chumby.public());
+    let key = chumby.public().to_string();
 
     // Not registered, it is turned away, and asking gets it nothing.
     wait_for(20, "the API", || TcpStream::connect(&api).ok());
@@ -215,15 +215,16 @@ fn end_to_end() {
     let mut lines = added.lines();
     assert_eq!(lines.next(), Some("server=192.0.2.1"));
     assert_eq!(lines.next(), Some("api_port=7341"));
-    let server_key = neochumby_proto::unhex_key(lines.next().unwrap().strip_prefix("server_key=").unwrap()).unwrap();
+    let server_key: PublicKey = lines.next().unwrap().strip_prefix("server_key=").unwrap().parse().unwrap();
+    let hello = Msg::Hello { version: VERSION, name: "kitchen".parse().unwrap() };
     let stranger = Identity::generate().unwrap();
     let mut s = Session::connect(TcpStream::connect(&api).unwrap(), &stranger, &server_key).unwrap();
-    s.send(&Msg::Hello { name: "kitchen".into() }).unwrap();
+    s.send(&hello).unwrap();
     assert_eq!(s.recv().unwrap(), Msg::Unpaired);
     drop(s);
 
     // Another key under its name only with --replace.
-    let (ok, _, why) = nd(&["add", "kitchen", &hex(&stranger.public())]);
+    let (ok, _, why) = nd(&["add", "kitchen", &stranger.public().to_string()]);
     assert!(!ok && why.contains("--replace"), "{why}");
     let (ok, _, why) = nd(&["set", "kitchen", &format!("{START}=wx")]);
     assert!(ok, "{why}");
@@ -236,10 +237,10 @@ fn end_to_end() {
 
     // The Chumby gets the start app the owner chose.
     let mut s = Session::connect(TcpStream::connect(&api).unwrap(), &chumby, &server_key).unwrap();
-    s.send(&Msg::Hello { name: "kitchen".into() }).unwrap();
+    s.send(&hello).unwrap();
     assert_eq!(s.recv().unwrap(), Msg::Welcome);
     match s.recv().unwrap() {
-        Msg::Config(pairs) => assert!(pairs.contains(&(START.into(), "wx".into())), "{pairs:?}"),
+        Msg::Config(c) => assert_eq!(c.settings.start.as_ref().map(Name::as_str), Some("wx")),
         m => panic!("not its settings: {m:?}"),
     }
     drop(s);
@@ -247,10 +248,10 @@ fn end_to_end() {
     // It opens a companion, after its settings, and the companion answers
     // from its sandbox (or says what failed there).
     let mut s = Session::connect(TcpStream::connect(&api).unwrap(), &chumby, &server_key).unwrap();
-    s.send(&Msg::Hello { name: "kitchen".into() }).unwrap();
+    s.send(&hello).unwrap();
     assert_eq!(s.recv().unwrap(), Msg::Welcome);
     assert!(matches!(s.recv().unwrap(), Msg::Config(_)));
-    s.send(&Msg::Open { app: "echo".into() }).unwrap();
+    s.send(&Msg::Open { app: "echo".parse().unwrap() }).unwrap();
     s.send(&Msg::Data(b"hi".to_vec())).unwrap();
     let got = wait_for(20, "the companion's answer", || match s.recv_timeout(Duration::from_millis(100)).unwrap() {
         Some(Msg::Data(d)) => Some(Ok(d)),
@@ -270,7 +271,7 @@ fn end_to_end() {
     // Forgotten, it is turned away at once.
     assert!(nd(&["forget", "kitchen"]).0);
     let mut s = Session::connect(TcpStream::connect(&api).unwrap(), &chumby, &server_key).unwrap();
-    s.send(&Msg::Hello { name: "kitchen".into() }).unwrap();
+    s.send(&hello).unwrap();
     assert_eq!(s.recv().unwrap(), Msg::Unpaired);
     drop(s);
 

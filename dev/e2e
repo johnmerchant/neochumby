@@ -15,14 +15,18 @@
 #       a real Chumby, paired and set dev=on
 #
 # E2E_SCENARIOS, a space-separated list of boot, touched, smoke, transitions,
-# link, pairing, powercut, stock and airplay, runs only those; by default, all.
+# link, pairing, powercut, stock, airplay and wasm-frontend, runs only those;
+# by default, all.
 #
 # TREE from tools/tree, with doom and neochumby-sync, and for the stock
 # firmware's scenario its sideload files (`tools/tree OUT --sideload DIR doom`);
 # NEOCHUMBYD the neochumbyd built with it, for this
 # machine (link, pairing and powercut run it here, at the other end of the
 # emulated Chumby's serial line). NEOCHUMBY_AIRPLAY_STANDIN (dev/airplay-standin,
-# built for the Chumby) dev/emulate-airplay, for a TREE with airplay. Each scenario's screenshots and logs go in
+# built for the Chumby) dev/emulate-airplay, for a TREE with airplay; and
+# NEOCHUMBY_AIRPLAY_FRONTEND beside it (the directory of apps/airplay/wasm's
+# app, from tools/tree), wasm-frontend: the same, with that app approved as
+# AirPlay's frontend. Each scenario's screenshots and logs go in
 # OUT/<scenario>/, its output in OUT/<scenario>.txt, and the results in
 # OUT/summary.txt. A scenario a backend can't run exits 77: skipped, not
 # failed. The exit status is 1 if any failed.
@@ -109,7 +113,7 @@ run() {
 }
 
 wanted() {
-  case " ${E2E_SCENARIOS:-boot touched smoke transitions link pairing powercut stock airplay} " in
+  case " ${E2E_SCENARIOS:-boot touched smoke transitions link pairing powercut stock airplay wasm-frontend} " in
   *" $1 "*) return 0 ;;
   esac
   return 1
@@ -125,6 +129,10 @@ wanted() {
 ! wanted stock || run stock "$dev/emulate-stock" "$tree" "$out/stock"
 if [ -n "${NEOCHUMBY_AIRPLAY_STANDIN:-}" ] && wanted airplay; then
   run airplay "$dev/emulate-airplay" "$tree" "$NEOCHUMBY_AIRPLAY_STANDIN" "$out/airplay"
+fi
+if [ -n "${NEOCHUMBY_AIRPLAY_STANDIN:-}" ] && [ -n "${NEOCHUMBY_AIRPLAY_FRONTEND:-}" ] && wanted wasm-frontend; then
+  run wasm-frontend "$dev/emulate-airplay" "$tree" "$NEOCHUMBY_AIRPLAY_STANDIN" "$out/wasm-frontend" \
+    "$NEOCHUMBY_AIRPLAY_FRONTEND"
 fi
 
 echo "--"

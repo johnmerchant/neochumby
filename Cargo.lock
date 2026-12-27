@@ -2131,6 +2131,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "neochumby-airplay-wasm"
+version = "0.1.0"
+dependencies = [
+ "neochumby-airplay",
+ "neochumby-airplay-proto",
+ "neochumby-guest",
+]
+
+[[package]]
 name = "neochumby-aquarium"
 version = "0.1.0"
 dependencies = [
@@ -2270,6 +2279,7 @@ dependencies = [
 name = "neochumby-manifest"
 version = "0.1.0"
 dependencies = [
+ "neochumby-proto",
  "toml",
 ]
 
@@ -2375,9 +2385,9 @@ name = "neochumby-wasm"
 version = "0.1.0"
 dependencies = [
  "neochumby",
+ "neochumby-proto",
  "neochumby-sys",
  "neochumby-wamr",
- "sha2 0.11.3",
  "wat",
 ]
 
@@ -2399,7 +2409,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tar",
  "toml",
  "ureq",

@@ -369,7 +369,7 @@ impl run::Device for Chumby {
 fn session() {
     // What programs call this machine: the kernel starts with none. As root,
     // and it's no matter if it can't: nothing depends on it.
-    let _ = std::fs::write("/proc/sys/kernel/hostname", neochumby::conf::name());
+    let _ = std::fs::write("/proc/sys/kernel/hostname", neochumby::conf::name().as_str());
     // On a Chumby with no network, its serial line to neochumbyd: before
     // anything connects there.
     line::start();
@@ -385,30 +385,24 @@ fn session() {
     // only as far as the tree goes (start.rs, player.rs).
     let settings = settings::load();
     let core = core_services(&root);
-    let (local, local_player) = (conf::get(conf::CONF, "start"), conf::get(conf::CONF, "player"));
-    let local_transition = conf::get(conf::CONF, "transition");
-    let choice = chosen(settings.start.as_deref(), local.as_deref());
-    let player = player::choose(&all, chosen(settings.player.as_deref(), local_player.as_deref()));
+    let local = conf::settings(conf::CONF);
+    let choice = chosen(settings.start.as_deref(), local.start.as_deref());
+    let player = player::choose(&all, chosen(settings.player.as_deref(), local.player.as_deref()));
     match player {
         Some(m) => eprintln!("neochumby: the player is {}", m.name),
         None => eprintln!("neochumby: no player here (player = true in a manifest)"),
     }
-    let transition = transition::choose(&all, chosen(settings.transition.as_deref(), local_transition.as_deref()));
-    let effect = settings.other.iter().find(|(k, _)| k == "transition_effect").map(|(_, v)| v.clone());
+    let transition = transition::choose(&all, chosen(settings.transition.as_deref(), local.transition.as_deref()));
+    let effect = settings.get("transition_effect");
     let transitions = transition.and_then(|t| transition::Transitions::new(t, &root, Default::default(), effect));
     // The owner's font and colours for text-mode apps, as `start` is
     // chosen: names, checked as each terminal opens.
-    let setting = |key: &str| {
-        let server = settings.other.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        server.or_else(|| conf::get(conf::CONF, key))
-    };
+    let setting = |key: &str| settings.get(key).or_else(|| local.get(key));
     let look = terminal::Look { font: setting("font"), colors: setting("colors") };
     // The frontends the owner approved (`frontend_<app>=`), as `start` is
     // chosen: names, trusted only as far as the tree goes (frontend.rs).
-    let approved = frontend::resolve(&all, |key| {
-        let server = settings.other.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        let local = conf::get(conf::CONF, key);
-        chosen(server, local.as_deref()).map(|(from, v)| (from, v.to_string()))
+    let approved = frontend::resolve(&all, |app| {
+        chosen(settings.frontend(app), local.frontend(app)).map(|(from, f)| (from, f.clone()))
     });
     frontend::init(&all, approved);
     // The services' sockets, before any app runs (frontend.rs).
@@ -489,7 +483,7 @@ fn live_set(root: &Path) -> PathBuf {
 
 /// A setting from the server, else `local` (from the stick's neochumby.conf), with
 /// where it came from.
-fn chosen<'a>(server: Option<&'a str>, local: Option<&'a str>) -> Option<(&'static str, &'a str)> {
+fn chosen<'a, T: ?Sized>(server: Option<&'a T>, local: Option<&'a T>) -> Option<(&'static str, &'a T)> {
     match server {
         Some(s) => Some(("the server's settings", s)),
         None => local.map(|s| (conf::CONF, s)),
@@ -505,7 +499,7 @@ fn core_services(root: &Path) -> Vec<App> {
     }
     vec![App {
         dir: root.to_path_buf(),
-        name: "neochumby-sync".into(),
+        name: "neochumby-sync".parse().expect("a name"),
         title: None,
         exec: None,
         color: 0,
@@ -516,7 +510,7 @@ fn core_services(root: &Path) -> Vec<App> {
         button: false,
         // It mounts the stick.
         companion: false,
-        access: neochumby::apps::Access { root: true, ..Default::default() },
+        access: apps::Access::NONE.with(apps::Word::Root),
         player: false,
         font: None,
         tap: Vec::new(),

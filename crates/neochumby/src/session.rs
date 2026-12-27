@@ -69,13 +69,15 @@
 //!                             `player = true`), which a start app's MUSIC
 //!                             button opens; unset when there's none
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
+use std::str::FromStr;
 
-use neochumby_proto::valid_name;
+use neochumby_proto::Name;
 use neochumby_sys::fd;
 
 /// The variable holding the pipe's descriptor.
@@ -101,14 +103,14 @@ pub const MAX_BRIGHTNESS: u32 = 65535;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Run this app next.
-    Open(String),
+    Open(Name),
     /// Unmute the speaker at this master volume (0-100), or, with None,
     /// mute it and put back the volume it booted with: for a jailed app,
     /// which can't (neochumby::audio asks).
     Speaker(Option<u32>),
-    /// Play this stream (an http:// URL, [`valid_url`]) through the
-    /// Chumby's own player, or, with None, stop it.
-    Play(Option<String>),
+    /// Play this stream through the Chumby's own player, or, with None,
+    /// stop it.
+    Play(Option<StreamUrl>),
     /// Set the backlight, 0 to [`MAX_BRIGHTNESS`].
     Brightness(u32),
     /// Pause, resume or toggle the default player (the start app, and
@@ -125,16 +127,39 @@ pub enum Player {
     Toggle,
 }
 
-/// Whether `url` is one `play` takes: http:// (the stock player has no
-/// TLS), a host, at most [`MAX_URL`] bytes, and only the characters a URL
-/// may hold unescaped. The session passes it to the player as one argument,
-/// never through a shell; this keeps out anything else besides.
-pub fn valid_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else { return false };
-    url.len() <= MAX_URL
-        && !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
+/// A URL `play` takes: http:// (the stock player has no TLS), a host, at
+/// most [`MAX_URL`] bytes, and only the characters a URL may hold unescaped.
+/// The session passes it to the player as one argument, never through a
+/// shell; this keeps out anything else besides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamUrl(String);
+
+impl StreamUrl {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for StreamUrl {
+    type Err = io::Error;
+    fn from_str(url: &str) -> io::Result<StreamUrl> {
+        let ok = url.len() <= MAX_URL
+            && url.strip_prefix("http://").is_some_and(|rest| {
+                !rest.is_empty()
+                    && !rest.starts_with(['/', '?', '#'])
+                    && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
+            });
+        match ok {
+            true => Ok(StreamUrl(url.to_string())),
+            false => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{url:?}: not a URL play takes"))),
+        }
+    }
+}
+
+impl fmt::Display for StreamUrl {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl Request {
@@ -142,11 +167,11 @@ impl Request {
     pub fn parse(line: &str) -> Option<Request> {
         let mut words = line.split(' ');
         match (words.next()?, words.next(), words.next()) {
-            ("open", Some(app), None) if valid_name(app) => Some(Request::Open(app.to_string())),
+            ("open", Some(app), None) => app.parse().ok().map(Request::Open),
             ("speaker", Some("off"), None) => Some(Request::Speaker(None)),
             ("speaker", Some(v), None) => v.parse().ok().filter(|v| *v <= 100).map(|v| Request::Speaker(Some(v))),
             ("play", Some("off"), None) => Some(Request::Play(None)),
-            ("play", Some(url), None) if valid_url(url) => Some(Request::Play(Some(url.to_string()))),
+            ("play", Some(url), None) => url.parse().ok().map(|u| Request::Play(Some(u))),
             ("brightness", Some(n), None) => n.parse().ok().filter(|n| *n <= MAX_BRIGHTNESS).map(Request::Brightness),
             ("player", Some("pause"), None) => Some(Request::Player(Player::Pause)),
             ("player", Some("resume"), None) => Some(Request::Player(Player::Resume)),
@@ -175,7 +200,7 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     /// To services: this app is now in front.
-    Front(String),
+    Front(Name),
     /// To the start app in front: the top button was pressed.
     Button,
     /// To the default player's service: stop playing, ready to resume.
@@ -188,7 +213,7 @@ impl Notice {
     /// The notice a line holds, or None for a line this end doesn't know.
     pub fn parse(line: &str) -> Option<Notice> {
         match line.split_once(' ') {
-            Some(("front", app)) if valid_name(app) => Some(Notice::Front(app.to_string())),
+            Some(("front", app)) => app.parse().ok().map(Notice::Front),
             None if line == "button" => Some(Notice::Button),
             None if line == "pause" => Some(Notice::Pause),
             None if line == "resume" => Some(Notice::Resume),
@@ -207,14 +232,36 @@ impl Notice {
     }
 }
 
-/// Why the session opened this app: NEOCHUMBY_REASON, if set.
-pub fn reason() -> Option<String> {
-    std::env::var(REASON_ENV).ok().filter(|r| !r.is_empty())
+/// Why the session opened an app, when it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The top button was pressed.
+    Button,
+}
+
+impl Reason {
+    /// NEOCHUMBY_REASON's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::Button => "button",
+        }
+    }
+
+    /// The reason `s` is, or None for one this app doesn't know.
+    pub fn parse(s: &str) -> Option<Reason> {
+        (s == Reason::Button.as_str()).then_some(Reason::Button)
+    }
+}
+
+/// Why the session opened this app: NEOCHUMBY_REASON, if set to a reason
+/// this app knows.
+pub fn reason() -> Option<Reason> {
+    Reason::parse(&std::env::var(REASON_ENV).ok()?)
 }
 
 /// The Chumby's name (NEOCHUMBY_NAME), if the session gave it.
-pub fn name() -> Option<String> {
-    std::env::var(NAME_ENV).ok().filter(|n| !n.is_empty())
+pub fn name() -> Option<Name> {
+    std::env::var(NAME_ENV).ok()?.parse().ok()
 }
 
 /// The free space on the stick, in KiB, as the app started
@@ -231,8 +278,8 @@ pub fn storage() -> Option<std::path::PathBuf> {
 
 /// This Chumby's default player, to `open`: NEOCHUMBY_PLAYER, if set to
 /// an app name. None when there's no player (grey out a MUSIC button).
-pub fn player() -> Option<String> {
-    std::env::var(PLAYER_ENV).ok().filter(|m| valid_name(m))
+pub fn player() -> Option<Name> {
+    std::env::var(PLAYER_ENV).ok()?.parse().ok()
 }
 
 /// Splits what arrives into lines. A line longer than [`MAX_LINE`], or not
@@ -314,21 +361,19 @@ impl Pipe {
         Ok((Pipe { sock: mine, lines: Lines::default(), waiting: Vec::new() }, theirs))
     }
 
-    /// Asks the session to run `app` next. Exit after this.
+    /// Asks the session to run `app` next. Exit after this. Fails if `app`
+    /// isn't an app's name.
     pub fn open(&mut self, app: &str) -> io::Result<()> {
-        self.send(&Request::Open(app.to_string()).line())
+        let app = app.parse().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{app:?}: {e}")))?;
+        self.send(&Request::Open(app).line())
     }
 
     /// Asks the session to play `url` (an http:// stream), or with None to
     /// stop. Take the speaker first (neochumby::audio): the session stops
     /// the stream when another process takes it. Carry on after this.
     pub fn play(&mut self, url: Option<&str>) -> io::Result<()> {
-        if let Some(u) = url
-            && !valid_url(u)
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{u:?}: not a URL play takes")));
-        }
-        self.send(&Request::Play(url.map(str::to_string)).line())
+        let url = url.map(str::parse).transpose()?;
+        self.send(&Request::Play(url).line())
     }
 
     /// Asks the session to set the backlight (0 to [`MAX_BRIGHTNESS`]): for
@@ -410,9 +455,21 @@ impl Pipe {
 mod tests {
     use super::*;
 
+    fn name(n: &str) -> Name {
+        n.parse().unwrap()
+    }
+
+    #[test]
+    fn reasons() {
+        assert_eq!(Reason::parse(Reason::Button.as_str()), Some(Reason::Button));
+        for unknown in ["", "Button", "alarm"] {
+            assert_eq!(Reason::parse(unknown), None, "{unknown}");
+        }
+    }
+
     #[test]
     fn requests() {
-        assert_eq!(Request::parse("open doom"), Some(Request::Open("doom".into())));
+        assert_eq!(Request::parse("open doom"), Some(Request::Open(name("doom"))));
         assert_eq!(Request::parse("player toggle"), Some(Request::Player(Player::Toggle)));
         for unknown in [
             "",
@@ -430,8 +487,8 @@ mod tests {
         }
         let player = [Player::Pause, Player::Resume, Player::Toggle].map(Request::Player);
         for r in [
-            Request::Open("wx".into()),
-            Request::Play(Some("http://ice1.somafm.com/groovesalad-128-mp3".into())),
+            Request::Open(name("wx")),
+            Request::Play(Some("http://ice1.somafm.com/groovesalad-128-mp3".parse().unwrap())),
             Request::Play(None),
             Request::Brightness(9000),
         ]
@@ -450,7 +507,7 @@ mod tests {
     #[test]
     fn urls_play_takes() {
         for ok in ["http://a", "http://ice1.somafm.com:80/dronezone-128-mp3", "http://h/p?a=1&b=%20#x"] {
-            assert!(valid_url(ok), "{ok}");
+            assert!(ok.parse::<StreamUrl>().is_ok(), "{ok}");
         }
         let long = format!("http://h/{}", "x".repeat(MAX_URL));
         for bad in [
@@ -468,18 +525,18 @@ mod tests {
             "http://h/é",
             &long,
         ] {
-            assert!(!valid_url(bad), "{bad}");
+            assert!(bad.parse::<StreamUrl>().is_err(), "{bad}");
             assert_eq!(Request::parse(&format!("play {bad}")), None, "{bad}");
         }
     }
 
     #[test]
     fn notices() {
-        assert_eq!(Notice::parse("front doom"), Some(Notice::Front("doom".into())));
+        assert_eq!(Notice::parse("front doom"), Some(Notice::Front(name("doom"))));
         for unknown in ["front", "front ", "front Doom", "front doom now", "back doom"] {
             assert_eq!(Notice::parse(unknown), None, "{unknown:?}");
         }
-        assert_eq!(Notice::Front("wx".into()).line(), "front wx\n");
+        assert_eq!(Notice::Front(name("wx")).line(), "front wx\n");
         assert_eq!(Notice::parse("button"), Some(Notice::Button));
         assert_eq!(Notice::parse("button now"), None);
         assert_eq!(Notice::Button.line(), "button\n");
@@ -515,6 +572,8 @@ mod tests {
         let mut app = Pipe { sock: theirs, lines: Lines::default(), waiting: Vec::new() };
         assert_eq!(session.receive(), Received::default());
         app.open("doom").unwrap();
+        assert!(app.open("doom\nplay off").is_err());
+        assert!(app.play(Some("http://h/a b")).is_err());
         app.send("something new\n").unwrap();
         let r = session.receive();
         assert_eq!(r.lines, ["open doom", "something new"]);

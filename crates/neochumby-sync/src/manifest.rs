@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 
-use neochumby_proto::{MAX_MSG, Msg, hex, unhex};
+use neochumby_proto::{MAX_MSG, Msg, Sha256};
 use ring::digest::{Context, SHA256};
 
 use crate::{Entry, Limits, invalid};
@@ -57,25 +57,25 @@ fn reserved(c: &str) -> bool {
 }
 
 pub fn line(e: &Entry) -> String {
-    format!("{} {} {}\n", hex(&e.sha256), e.size, e.path)
+    format!("{} {} {}\n", e.sha256, e.size, e.path)
 }
 
 /// One line (without its newline), if it is a whole, valid one.
 pub fn parse_line(l: &str) -> Option<Entry> {
     let mut f = l.splitn(3, ' ');
     let (h, size, path) = (f.next()?, f.next()?, f.next()?);
-    let sha256 = (h.len() == 64).then(|| unhex(h).ok()).flatten()?.try_into().ok()?;
+    let sha256 = h.parse().ok()?;
     let size = size.parse().ok().filter(|_| size.bytes().all(|b| b.is_ascii_digit()))?;
     valid_path(path).then(|| Entry { path: path.into(), size, sha256 })
 }
 
 /// The digest of a manifest: SHA-256 over its lines.
-pub fn digest(entries: &[Entry]) -> [u8; 32] {
+pub fn digest(entries: &[Entry]) -> Sha256 {
     let mut c = Context::new(&SHA256);
     for e in entries {
         c.update(line(e).as_bytes());
     }
-    c.finish().as_ref().try_into().expect("32 bytes")
+    c.finish().into()
 }
 
 /// Whether a Chumby will write `entries` as a set: within its limits,
@@ -126,7 +126,7 @@ pub fn marker(entries: &[Entry]) -> String {
     for e in entries {
         s.push_str(&line(e));
     }
-    s.push_str(&format!("end {} {}\n", entries.len(), hex(&digest(entries))));
+    s.push_str(&format!("end {} {}\n", entries.len(), digest(entries)));
     s
 }
 
@@ -148,7 +148,7 @@ pub fn parse_marker(s: &str, limits: &Limits) -> io::Result<Vec<Entry>> {
         .iter()
         .map(|l| parse_line(l).ok_or_else(|| invalid(format!("bad line {l:?}"))))
         .collect::<io::Result<Vec<Entry>>>()?;
-    if count.parse::<usize>().ok() != Some(entries.len()) || sum != hex(&digest(&entries)) {
+    if count.parse::<usize>().ok() != Some(entries.len()) || sum.parse() != Ok(digest(&entries)) {
         return Err(invalid("marker does not match its manifest"));
     }
     validate(&entries, limits)?;
@@ -196,8 +196,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub fn entry(path: &str, data: &[u8]) -> Entry {
-        let h = ring::digest::digest(&SHA256, data);
-        Entry { path: path.into(), size: data.len() as u64, sha256: h.as_ref().try_into().unwrap() }
+        Entry { path: path.into(), size: data.len() as u64, sha256: Sha256::of(data) }
     }
 
     #[test]
@@ -314,8 +313,7 @@ pub(crate) mod tests {
         assert!(msgs.len() > 1);
         let mut back = Vec::new();
         for (i, m) in msgs.iter().enumerate() {
-            assert!(m.encode().len() <= MAX_MSG);
-            let Msg::SyncManifest { entries, last } = Msg::decode(&m.encode()).unwrap() else { panic!() };
+            let Msg::SyncManifest { entries, last } = Msg::decode(&m.encode().unwrap()).unwrap() else { panic!() };
             assert_eq!(last, i == msgs.len() - 1);
             back.extend(entries);
         }

@@ -23,13 +23,19 @@ ignore = [
     # instant through genact itself, and zbus's split-out crates through
     # keepawake, which genact uses to keep a desktop awake (never on a
     # Chumby), and chrono and humantime through genact itself. Unmaintained,
-    # with no known vulnerability. They go when genact moves on.
+    # with no known vulnerability but zbus's own, below. They go when genact
+    # moves on.
     { id = "RUSTSEC-2024-0384", reason = "instant: unmaintained, through genact" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6, through genact's keepawake" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6, through genact's keepawake" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6, through genact's keepawake" },
     { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained, through genact" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, through genact" },
+    # A vulnerability: a message can cut a program off from D-Bus (denial of
+    # service). Patched only in zbus 6.9.0 and later, and keepawake 0.6.1, the
+    # newest, needs ^5.3. genact connects to D-Bus only with --inhibit, which
+    # is off unless given, and apps/genact never gives it.
+    { id = "RUSTSEC-2026-0724", reason = "zbus: genact uses D-Bus only with --inhibit, which our app never passes; the fix needs zbus 6, which keepawake 0.6.1 doesn't take" },
 ]
 
 [licenses]

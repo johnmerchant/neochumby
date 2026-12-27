@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use neochumby_proto::Msg;
+use neochumby_proto::dev::clean_line;
+use neochumby_proto::{Msg, Sha256, SyncDone};
 use ring::digest::{Context, SHA256};
 
 use crate::{CHUNK, Entry, LIMITS, Link, Timing, invalid, manifest, next, recv_manifest, unexpected};
@@ -45,7 +46,7 @@ impl Tree {
 /// Files' hashes, kept while their size, times and inode stay the same, so
 /// a round hashes only what changed.
 #[derive(Default)]
-pub struct Hashes(Mutex<HashMap<PathBuf, (Stamp, [u8; 32])>>);
+pub struct Hashes(Mutex<HashMap<PathBuf, (Stamp, Sha256)>>);
 
 type Stamp = (u64, i64, i64, i64, u64, u64);
 
@@ -55,7 +56,7 @@ fn stamp(m: &fs::Metadata) -> Stamp {
 
 impl Hashes {
     /// `file`'s size and SHA-256.
-    pub fn get(&self, file: &Path) -> io::Result<(u64, [u8; 32])> {
+    pub fn get(&self, file: &Path) -> io::Result<(u64, Sha256)> {
         let before = fs::symlink_metadata(file)?;
         if let Some((s, h)) = self.0.lock().unwrap().get(file)
             && *s == stamp(&before)
@@ -79,7 +80,7 @@ impl Hashes {
         if stamp(&after) != stamp(&before) || n != after.len() {
             return Err(invalid(format!("{}: changed while it was hashed", file.display())));
         }
-        let h: [u8; 32] = c.finish().as_ref().try_into().expect("32 bytes");
+        let h = Sha256::from(c.finish());
         self.0.lock().unwrap().insert(file.to_path_buf(), (stamp(&after), h));
         Ok((n, h))
     }
@@ -131,23 +132,23 @@ pub enum Served {
     UpToDate,
     /// The tree is one a Chumby would refuse; it was told why.
     Refused(String),
-    /// `files` sent, `bytes` in all, and what the Chumby said of it.
-    Sent { files: usize, bytes: u64, ok: bool, detail: String },
+    /// `files` sent, `bytes` in all, and how the Chumby said it ended.
+    Sent { files: usize, bytes: u64, done: SyncDone },
 }
 
 /// Ends a round before it starts, telling the Chumby why.
 pub fn refuse(s: &mut dyn Link, why: String) -> io::Result<Served> {
-    s.send(&Msg::SyncDone { ok: false, detail: why.chars().take(1000).collect() })?;
+    s.send(&Msg::SyncRefused(clean_line(&why)))?;
     Ok(Served::Refused(why))
 }
 
 /// One round, the Chumby having sent `SyncHave { live }`. The tree is
 /// checked as the Chumby will check it first, so one it would refuse is
 /// never sent; the Chumby is told why instead.
-pub fn round(s: &mut dyn Link, live: [u8; 32], tree: &Tree) -> io::Result<Served> {
+pub fn round(s: &mut dyn Link, live: Option<Sha256>, tree: &Tree) -> io::Result<Served> {
     let clock = TIMING.start();
     let entries = tree.manifest();
-    if manifest::digest(&entries) == live {
+    if Some(manifest::digest(&entries)) == live {
         s.send(&Msg::SyncUpToDate)?;
         return Ok(Served::UpToDate);
     }
@@ -172,7 +173,7 @@ pub fn round(s: &mut dyn Link, live: [u8; 32], tree: &Tree) -> io::Result<Served
     loop {
         match next(s, &clock)? {
             Msg::SyncProgress { .. } => {}
-            Msg::SyncDone { ok, detail } => return Ok(Served::Sent { files: need.len(), bytes, ok, detail }),
+            Msg::SyncDone(done) => return Ok(Served::Sent { files: need.len(), bytes, done }),
             m => return Err(unexpected(&m)),
         }
     }
@@ -187,7 +188,7 @@ fn send_file(s: &mut dyn Link, e: &Entry, file: &Path) -> io::Result<()> {
     let mut buf = vec![0u8; CHUNK];
     let mut left = e.size;
     while left > 0 {
-        let want = (left as usize).min(CHUNK);
+        let want = usize::try_from(left).map_or(CHUNK, |l| l.min(CHUNK));
         let n = f.read(&mut buf[..want])?;
         if n == 0 {
             return Err(invalid(format!("{}: shorter than when it was hashed", e.path)));
@@ -196,7 +197,7 @@ fn send_file(s: &mut dyn Link, e: &Entry, file: &Path) -> io::Result<()> {
         s.send(&Msg::SyncData(buf[..n].to_vec()))?;
         left -= n as u64;
     }
-    if c.finish().as_ref() != e.sha256 {
+    if Sha256::from(c.finish()) != e.sha256 {
         return Err(invalid(format!("{}: changed since it was hashed", e.path)));
     }
     Ok(())

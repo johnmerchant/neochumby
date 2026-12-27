@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use neochumby::service;
 use neochumby_airplay::screen::{self, Action, Grid, Input, Inputs, Layout};
 use neochumby_airplay_proto::frontend::{NowPlaying, ToFrontend, ToService};
-use neochumby_airplay_proto::{APP, Play, Reader, send};
+use neochumby_airplay_proto::{APP, Play, Reader, Received, send};
 use neochumby_sys::{fd, pty};
 
 /// A terminal that doesn't say its size: Spleen 5x8's.
@@ -46,7 +46,9 @@ impl Service {
         let mut out = Vec::new();
         loop {
             match self.reader.next::<ToFrontend>(&mut self.sock) {
-                Ok(Some(m)) => out.push(m),
+                Ok(Some(Received::Message(m))) => out.push(m),
+                // A newer service's.
+                Ok(Some(Received::Unknown)) => {}
                 Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(out),
                 Err(e) => return Err(e),

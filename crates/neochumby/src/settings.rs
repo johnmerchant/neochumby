@@ -9,7 +9,7 @@
 use std::io;
 use std::time::Duration;
 
-use neochumby_proto::{Identity, Session, Settings, Stream as _, unhex_key, version};
+use neochumby_proto::{Identity, Session, Settings, Stream as _, version};
 
 use crate::conf::{self, Paired};
 
@@ -35,8 +35,7 @@ pub fn load() -> Settings {
             Err(e) => eprintln!("neochumby: settings from {}: {e}; using the last ones", p.server),
         }
     }
-    let kept = conf::read_state(SETTINGS).unwrap_or_default();
-    Settings::from_pairs(kept.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())))
+    conf::settings(SETTINGS)
 }
 
 fn fetch(p: &Paired) -> io::Result<Settings> {
@@ -45,34 +44,30 @@ fn fetch(p: &Paired) -> io::Result<Settings> {
 
 /// A session with the paired neochumbyd, past `Welcome` and `Config`, at
 /// the protocol version the two agree on, and this Chumby's settings from
-/// it (only pairs it keeps: neochumby_proto::settings::valid).
-/// neochumby-sync carries on with it.
+/// it. neochumby-sync carries on with it.
 pub fn connect(p: &Paired) -> io::Result<(Session, Settings)> {
     let me = Identity::from_secret(&p.secret)?;
-    let server_key = unhex_key(&p.server_key)?;
-    let stream = crate::line::connect(&p.server, p.api_port, CONNECT)?;
+    let stream = crate::line::connect(&p.server, p.api_port.get(), CONNECT)?;
     stream.set_read_timeout(Some(ANSWER))?;
     stream.set_write_timeout(Some(ANSWER))?;
-    let mut s = Session::connect(stream, &me, &server_key)?;
-    // A neochumbyd from before Msg::Config sends nothing after Welcome:
-    // that times out, and the kept settings are used.
-    let (settings, clock) = version::hello_clock(&mut s, conf::name(), ANSWER)?;
-    if let Some(t) = clock {
+    let mut s = Session::connect(stream, &me, &p.server_key)?;
+    let config = version::hello(&mut s, conf::name(), ANSWER)?;
+    if let Some(t) = config.clock.and_then(|t| i64::try_from(t).ok()) {
         set_clock(t);
     }
-    Ok((s, settings))
+    Ok((s, config.settings))
 }
 
 /// How far the Chumby's clock may be from neochumbyd's before the session
 /// sets it: more than the time a Config takes to arrive.
-const CLOCK_SLACK: i64 = 30;
+const CLOCK_SLACK: u64 = 30;
 
 /// The Chumby's clock from neochumbyd's (`t`, seconds since the epoch), when
 /// it is off by more than [`CLOCK_SLACK`]: a Chumby Classic keeps no time
 /// while off, and its kernel finds no RTC, so it boots at 1970. Only as root (the session); anyone else leaves it.
 fn set_clock(t: i64) {
     let now = neochumby_sys::time::wall_clock();
-    if (now - t).abs() <= CLOCK_SLACK {
+    if now.abs_diff(t) <= CLOCK_SLACK {
         return;
     }
     match neochumby_sys::time::set_wall_clock(t) {
@@ -85,7 +80,7 @@ fn set_clock(t: i64) {
 /// Writes SETTINGS only when they changed: a stick's writes wear it, and each
 /// is synced.
 fn keep(s: &Settings) -> io::Result<()> {
-    let body: String = s.to_pairs().iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    let body = s.to_string();
     if conf::read_state(SETTINGS).is_some_and(|old| old == body) {
         return Ok(());
     }

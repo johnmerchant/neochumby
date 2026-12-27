@@ -1,55 +1,44 @@
 //! The protocol's version, agreed on at the start of each connection.
 //!
-//! Version 0 is the protocol from before versions were numbered, and its
-//! Chumbys and neochumbyds stay in service: each end must keep working
-//! with the other's version-0 build. A version-0 decoder refuses a tag it
-//! doesn't know and bytes after a message's last field, so a Chumby can't
-//! say its version first: neither a longer `Hello` nor a new message would
-//! get past a version-0 neochumbyd. neochumbyd says its version first
-//! instead, as a pair in the `Config` that every Chumby already takes:
+//! Each end says the newest version it speaks, the Chumby in its `Hello`
+//! and neochumbyd in its `Config`, and both then use the lower ([`agree`]):
 //!
 //! ```text
-//! Chumby      Hello { name }                     as in version 0
+//! Chumby      Hello { version, name }
 //! neochumbyd  Welcome
-//! neochumbyd  Config([settings..., ("proto.version", "1")])
-//! Chumby      Version(1)                         only if Config said >= 1
+//! neochumbyd  Config { version, clock, settings }
 //! ```
 //!
-//! - A version-0 Chumby drops the pair, as it drops any pair whose key
-//!   isn't all a-z and `_` (so it is never kept on its stick either), and
-//!   sends what it always sent next. neochumbyd takes a first message
-//!   that isn't `Version` to mean version 0, and handles it as before.
-//! - A version-0 neochumbyd sends no such pair. The Chumby stays at
-//!   version 0 and sends no `Version`, which that neochumbyd couldn't
-//!   decode.
-//! - Otherwise both ends use the lower of the two versions ([`agree`]).
+//! An end that speaks nothing as new as [`OLDEST`] is refused, saying so.
+//! One from before version 3 can't even say its version: its `Hello` and
+//! `Config` had other tags, which decode as [`Msg::Unknown`] here.
 //!
-//! The same `Config` carries neochumbyd's clock ([`CLOCK`], seconds since
-//! the epoch, UTC), for a Chumby that has no clock of its own to go by: a
-//! Chumby Classic has no battery for one, and its kernel finds no RTC. Like the version's, its key has a dot, so a
-//! Chumby that doesn't know it drops it.
+//! The `Config` carries neochumbyd's clock too, for a Chumby that has no
+//! clock of its own to go by: a Chumby Classic has no battery for one, and
+//! its kernel finds no RTC.
 //!
 //! Each end keeps the version agreed on in its [`Session`], which then
 //! sends no message newer than that ([`Msg::since`]). Until the two have
-//! agreed, a session is at version 0.
+//! agreed, a session is at [`OLDEST`].
 
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::settings::Settings;
-use crate::{Msg, Session, VERSION, invalid};
+use crate::msg::Config;
+use crate::{Msg, Name, OLDEST, Session, Settings, VERSION, invalid};
 
-/// The pair in `Config` that gives neochumbyd's version. Not a setting:
-/// a key with a dot is one no Chumby keeps and no owner can set.
-pub const KEY: &str = "proto.version";
+/// The version two ends use: the lower of theirs; an error if that is
+/// older than [`OLDEST`].
+pub fn agree(ours: u16, theirs: u16) -> io::Result<u16> {
+    let v = ours.min(theirs);
+    if v < OLDEST { Err(too_old()) } else { Ok(v) }
+}
 
-/// The pair in `Config` that gives neochumbyd's clock as it sent it:
-/// seconds since the epoch, UTC. Not a setting either.
-pub const CLOCK: &str = "proto.clock";
-
-/// The version two ends use: the lower of theirs.
-pub fn agree(ours: u16, theirs: u16) -> u16 {
-    ours.min(theirs)
+fn too_old() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("the other end speaks a protocol older than version {OLDEST}, the oldest this one does: update it"),
+    )
 }
 
 /// Whether a session at version `v` may send `msg`.
@@ -64,77 +53,61 @@ pub(crate) fn sendable(msg: &Msg, v: u16) -> io::Result<()> {
     }
 }
 
-/// neochumbyd, after `Welcome`: the Chumby's settings, saying its version.
-pub fn config(settings: &Settings) -> Msg {
-    config_as(settings, VERSION)
+/// neochumbyd, first: the Chumby's `Hello`, by `deadline`
+/// ([`io::ErrorKind::TimedOut`] if not), and the version agreed on. The
+/// name it gives itself, which is only its word: its key says who it is.
+pub fn take_hello(s: &mut Session, deadline: Instant) -> io::Result<Name> {
+    match s.recv_by(deadline)? {
+        Msg::Hello { version, name } => {
+            s.set_version(agree(VERSION, version)?);
+            Ok(name)
+        }
+        // Hello, before version 3.
+        Msg::Unknown { tag: 0, .. } => Err(too_old()),
+        m => Err(invalid(format!("expected Hello, not {m:?}"))),
+    }
 }
 
-fn config_as(settings: &Settings, ours: u16) -> Msg {
-    let mut pairs = settings.to_pairs();
-    pairs.push((KEY.to_string(), ours.to_string()));
-    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        pairs.push((CLOCK.to_string(), now.as_secs().to_string()));
-    }
-    Msg::Config(pairs)
+/// neochumbyd, after `Welcome`: the Chumby's settings, its version and its
+/// clock.
+pub fn config(settings: Settings) -> Msg {
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|t| t.as_secs());
+    Msg::Config(Config { version: VERSION, clock, settings })
 }
 
 /// neochumbyd, after sending [`config`]: the Chumby's first message after
-/// it. A `Version` first sets the session's version and is read past, as
-/// is any [`Msg::Unknown`]; without one, the Chumby is version 0. All of
-/// it by `deadline` ([`io::ErrorKind::TimedOut`] if not), so that a Chumby
-/// saying nothing doesn't hold the connection.
+/// it, past any [`Msg::Unknown`]. All of it by `deadline`
+/// ([`io::ErrorKind::TimedOut`] if not), so that a Chumby saying nothing
+/// doesn't hold the connection.
 pub fn after_config(s: &mut Session, deadline: Instant) -> io::Result<Msg> {
-    after_config_as(s, VERSION, deadline)
-}
-
-fn after_config_as(s: &mut Session, ours: u16, deadline: Instant) -> io::Result<Msg> {
-    let mut first = true;
     loop {
         match s.recv_by(deadline)? {
-            Msg::Version(theirs) if first => s.set_version(agree(ours, theirs)),
-            Msg::Version(_) => return Err(invalid("a second Version")),
             Msg::Unknown { .. } => {}
             m => return Ok(m),
         }
-        first = false;
     }
 }
 
 /// The Chumby: says `Hello` as `name`, takes `Welcome` and `Config`, each
-/// within `wait`, and agrees on the version. Its settings, without the
-/// version's pair. A neochumbyd that doesn't know the Chumby's key answers
+/// within `wait`, and agrees on the version: what `Config` said. A
+/// neochumbyd that doesn't know the Chumby's key answers
 /// [`io::ErrorKind::PermissionDenied`].
-pub fn hello(s: &mut Session, name: String, wait: Duration) -> io::Result<Settings> {
-    hello_clock(s, name, wait).map(|(settings, _)| settings)
-}
-
-/// As [`hello`], and neochumbyd's clock as it sent `Config` ([`CLOCK`],
-/// seconds since the epoch), if it said.
-pub fn hello_clock(s: &mut Session, name: String, wait: Duration) -> io::Result<(Settings, Option<i64>)> {
-    hello_as(s, name, wait, VERSION)
-}
-
-fn hello_as(s: &mut Session, name: String, wait: Duration, ours: u16) -> io::Result<(Settings, Option<i64>)> {
-    s.send(&Msg::Hello { name })?;
+pub fn hello(s: &mut Session, name: Name, wait: Duration) -> io::Result<Config> {
+    s.send(&Msg::Hello { version: VERSION, name })?;
     let mut next = || s.recv_timeout(wait)?.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
     match next()? {
         Msg::Welcome => {}
         Msg::Unpaired => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "no longer paired")),
         m => return Err(invalid(format!("unexpected {m:?}"))),
     }
-    let pairs = match next()? {
-        Msg::Config(pairs) => pairs,
+    let config = match next()? {
+        Msg::Config(c) => c,
+        // Config, before version 3.
+        Msg::Unknown { tag: 9, .. } => return Err(too_old()),
         m => return Err(invalid(format!("unexpected {m:?}"))),
     };
-    // A version-0 neochumbyd sends none: version 0.
-    let theirs = pairs.iter().find(|(k, _)| k == KEY).map_or(0, |(_, v)| v.parse().unwrap_or(0));
-    let v = agree(ours, theirs);
-    if v >= 1 {
-        s.set_version(v);
-        s.send(&Msg::Version(ours))?;
-    }
-    let clock = pairs.iter().find(|(k, _)| k == CLOCK).and_then(|(_, v)| v.parse().ok());
-    Ok((Settings::from_pairs(pairs.into_iter().filter(|(k, _)| k != KEY && k != CLOCK)), clock))
+    s.set_version(agree(VERSION, config.version)?);
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -160,116 +133,86 @@ mod tests {
     }
 
     fn settings() -> Settings {
-        Settings { start: Some("wx".into()), dev: true, ..Default::default() }
+        let mut s = Settings::default();
+        (s.start, s.dev) = (Some("wx".parse().unwrap()), true);
+        s
     }
 
-    /// neochumbyd at version `ours`, as api.rs runs it (version 0: as one
-    /// from before versions, which sends the bare settings): the
-    /// Chumby's first message after Config, and the version agreed.
-    fn server(ours: u16) -> impl FnOnce(Session) -> (Msg, u16) {
-        move |mut s| {
-            assert!(matches!(s.recv().unwrap(), Msg::Hello { .. }));
+    fn den() -> Name {
+        "den".parse().unwrap()
+    }
+
+    fn by() -> Instant {
+        Instant::now() + WAIT
+    }
+
+    #[test]
+    fn both_ends_agree() {
+        let (mut c, t) = pair(|mut s| {
+            assert_eq!(take_hello(&mut s, by()).unwrap(), den());
             s.send(&Msg::Welcome).unwrap();
-            if ours == 0 {
-                s.send(&Msg::Config(settings().to_pairs())).unwrap();
-                (s.recv().unwrap(), s.version())
-            } else {
-                s.send(&config_as(&settings(), ours)).unwrap();
-                (after_config_as(&mut s, ours, Instant::now() + WAIT).unwrap(), s.version())
-            }
-        }
-    }
-
-    #[test]
-    fn new_and_new_agree_on_the_lower() {
-        for (chumby, server_v, agreed) in [(1, 1, 1), (1, 3, 1), (3, 1, 1), (2, 3, 2)] {
-            let (mut c, t) = pair(server(server_v));
-            let (got, clock) = hello_as(&mut c, "den".into(), WAIT, chumby).unwrap();
-            assert_eq!(got, settings(), "the version's and the clock's pairs are not settings");
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-            assert!(clock.is_some_and(|t| (now - t).abs() < 60), "neochumbyd's clock: {clock:?}");
-            assert_eq!(c.version(), agreed);
-            c.send(&Msg::Dev).unwrap();
-            assert_eq!(t.join().unwrap(), (Msg::Dev, agreed));
-        }
-    }
-
-    #[test]
-    fn a_new_chumby_and_an_old_neochumbyd_stay_at_0() {
-        let (mut c, t) = pair(server(0));
-        assert_eq!(hello(&mut c, "den".into(), WAIT).unwrap(), settings());
-        assert_eq!(c.version(), 0);
-        // Nothing newer goes out, so the old decoder never sees it.
-        assert_eq!(c.send(&Msg::Version(1)).unwrap_err().kind(), io::ErrorKind::Unsupported);
-        c.send(&Msg::Open { app: "logs".into() }).unwrap();
-        // The old neochumbyd's first message after Config is the Open.
-        assert_eq!(t.join().unwrap(), (Msg::Open { app: "logs".into() }, 0));
-    }
-
-    #[test]
-    fn an_old_chumby_and_a_new_neochumbyd_stay_at_0() {
-        let (mut c, t) = pair(server(VERSION));
-        // A version-0 Chumby: Hello, Welcome, Config, then on.
-        c.send(&Msg::Hello { name: "den".into() }).unwrap();
-        assert_eq!(c.recv().unwrap(), Msg::Welcome);
-        let Msg::Config(pairs) = c.recv().unwrap() else { panic!() };
-        // What a version-0 Chumby keeps of them (its settings::valid): the
-        // settings, and not the version's pair.
-        let kept: Vec<_> = pairs
-            .iter()
-            .filter(|(k, v)| {
-                !k.is_empty()
-                    && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                    && !v.is_empty()
-                    && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".:/_-".contains(&b))
-            })
-            .cloned()
-            .collect();
-        assert_eq!(kept, settings().to_pairs());
-        c.send(&Msg::SyncHave { live: [0; 32] }).unwrap();
-        assert_eq!(t.join().unwrap(), (Msg::SyncHave { live: [0; 32] }, 0));
-    }
-
-    #[test]
-    fn unknown_messages_after_config_are_skipped() {
-        let (mut c, t) = pair(server(VERSION));
-        hello(&mut c, "den".into(), WAIT).unwrap();
-        // As a later version's skippable message would arrive.
-        c.send_body(&[200, 1, 2, 3]).unwrap();
+            s.send(&config(settings())).unwrap();
+            // Past a newer Chumby's hint.
+            (after_config(&mut s, by()).unwrap(), s.version())
+        });
+        let got = hello(&mut c, den(), WAIT).unwrap();
+        assert_eq!((got.version, &got.settings), (VERSION, &settings()));
+        // 2026 or later: it says its clock.
+        assert!(got.clock.unwrap() > 1_767_225_600);
+        assert_eq!(c.version(), VERSION);
+        c.send_body(&[200, 1]).unwrap();
         c.send(&Msg::Dev).unwrap();
         assert_eq!(t.join().unwrap(), (Msg::Dev, VERSION));
     }
 
-    /// A Chumby that says nothing after Config is given up on.
     #[test]
-    fn after_config_has_a_deadline() {
-        let (mut c, t) = pair(|mut s| {
-            s.recv().unwrap();
-            s.send(&Msg::Welcome).unwrap();
-            s.send(&config(&settings())).unwrap();
-            after_config(&mut s, Instant::now() + Duration::from_millis(200)).unwrap_err().kind()
-        });
-        hello(&mut c, "den".into(), WAIT).unwrap();
-        assert_eq!(t.join().unwrap(), io::ErrorKind::TimedOut);
+    fn the_lower_version_is_used_and_too_old_a_one_refused() {
+        assert_eq!(agree(7, 5).unwrap(), 5);
+        assert_eq!(agree(5, 7).unwrap(), 5);
+        assert_eq!(agree(OLDEST, OLDEST).unwrap(), OLDEST);
+        assert_eq!(agree(VERSION, OLDEST - 1).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        // A newer peer: this end's version.
+        let (mut c, t) = pair(|mut s| take_hello(&mut s, by()).map(|_| s.version()));
+        c.send(&Msg::Hello { version: VERSION + 9, name: den() }).unwrap();
+        assert_eq!(t.join().unwrap().unwrap(), VERSION);
     }
 
+    /// Either end from before version 3 is told apart from a broken one.
     #[test]
-    fn unpaired() {
+    fn a_peer_from_before_version_3_is_refused_saying_so() {
+        let (mut c, t) = pair(|mut s| take_hello(&mut s, by()).unwrap_err());
+        c.send_body(b"\x00\x00\x03den").unwrap();
+        let e = t.join().unwrap();
+        assert!(e.kind() == io::ErrorKind::Unsupported && e.to_string().contains("older"), "{e}");
+
         let (mut c, t) = pair(|mut s| {
-            s.recv().unwrap();
-            s.send(&Msg::Unpaired).unwrap();
+            take_hello(&mut s, by()).unwrap();
+            s.send(&Msg::Welcome).unwrap();
+            s.send_body(b"\x09\x00\x01\x00\x05start\x00\x02wx").unwrap();
         });
-        assert_eq!(hello(&mut c, "den".into(), WAIT).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let e = hello(&mut c, den(), WAIT).unwrap_err();
+        assert!(e.kind() == io::ErrorKind::Unsupported && e.to_string().contains("older"), "{e}");
         t.join().unwrap();
     }
 
     #[test]
-    fn gating() {
-        assert!(sendable(&Msg::Welcome, 0).is_ok());
-        assert!(sendable(&Msg::Version(1), 0).is_err());
-        assert!(sendable(&Msg::Version(1), 1).is_ok());
-        assert!(sendable(&Msg::Unknown { tag: 200, body: vec![] }, u16::MAX).is_err());
-        assert_eq!(agree(0, 1), 0);
-        assert_eq!(agree(VERSION, VERSION), VERSION);
+    fn a_chumby_no_longer_paired_is_told_apart() {
+        let (mut c, t) = pair(|mut s| s.send(&Msg::Unpaired).unwrap());
+        assert_eq!(hello(&mut c, den(), WAIT).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_chumby_saying_nothing_is_given_up_on() {
+        let (_c, t) = pair(|mut s| take_hello(&mut s, Instant::now() + Duration::from_millis(100)).unwrap_err());
+        assert_eq!(t.join().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn only_what_the_peer_knows_is_sent() {
+        assert!(sendable(&Msg::Dev, OLDEST).is_ok());
+        assert_eq!(sendable(&Msg::Dev, OLDEST - 1).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let unknown = Msg::Unknown { tag: 200, body: vec![] };
+        assert_eq!(sendable(&unknown, VERSION).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }

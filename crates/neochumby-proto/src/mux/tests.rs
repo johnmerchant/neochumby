@@ -283,13 +283,13 @@ fn a_session_runs_over_a_channel_as_over_tcp() {
         let c = server.accept().unwrap();
         let by = std::time::Instant::now() + Duration::from_secs(20);
         let mut s = Session::accept(c, &sid, by, |k| k == &cp).unwrap();
-        assert_eq!(s.recv().unwrap(), Msg::Hello { name: "den".into() });
+        assert_eq!(s.recv().unwrap(), Msg::Hello { version: 3, name: "den".parse().unwrap() });
         s.send(&Msg::Data(bytes(60_000, 3))).unwrap();
         s.recv().unwrap()
     });
     let c = chumby.open(WAIT).unwrap();
     let mut s = Session::connect(c, &cid, &sp).unwrap();
-    s.send(&Msg::Hello { name: "den".into() }).unwrap();
+    s.send(&Msg::Hello { version: 3, name: "den".parse().unwrap() }).unwrap();
     assert!(s.recv().unwrap() == Msg::Data(bytes(60_000, 3)));
     s.send(&Msg::Closed).unwrap();
     assert_eq!(t.join().unwrap(), Msg::Closed);

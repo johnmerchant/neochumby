@@ -89,7 +89,7 @@ impl Identity {
 /// What names the key in a SubjectPublicKeyInfo, if it is a key of ours.
 pub(crate) fn pin(spki: &[u8]) -> Result<PublicKey, Error> {
     halves(spki)?;
-    Ok(digest(&SHA256, spki).as_ref().try_into().expect("32 bytes"))
+    Ok(PublicKey::new(digest(&SHA256, spki).as_ref().try_into().expect("32 bytes")))
 }
 
 /// The ML-DSA and Ed25519 keys in a SubjectPublicKeyInfo.

@@ -27,10 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use neochumby_proto::valid_name;
+use neochumby_proto::Name;
 use neochumby_sys::process::{self, Signal};
 
-use crate::companion::{app_binary, manifest_value};
 use crate::confine::{self, Confine, Plan};
 
 const FIRST_WAIT: Duration = Duration::from_secs(1);
@@ -44,7 +43,7 @@ pub struct Servers {
 
 /// What a server program is run with.
 struct Server {
-    app: String,
+    app: Name,
     exe: PathBuf,
     home: PathBuf,
     state_dir: PathBuf,
@@ -57,13 +56,9 @@ struct Server {
 /// Starts the server program of every app in `tree` that has one.
 pub fn start(tree: &Path, state_dir: &Path, confine: &Confine) -> Servers {
     let stop = Arc::new(AtomicBool::new(false));
-    let mut apps: Vec<String> = std::fs::read_dir(tree.join("apps"))
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-        .unwrap_or_default();
-    apps.sort();
     let mut threads = Vec::new();
-    for app in apps.into_iter().filter(|a| valid_name(a)) {
-        let Some(exe) = app_binary(tree, &app, "server") else { continue };
+    for (app, manifest) in crate::tree::apps(tree) {
+        let Some(server) = manifest.server else { continue };
         let plan = match confine.plan(&app) {
             Ok(plan) => plan,
             Err(why) => {
@@ -72,12 +67,11 @@ pub fn start(tree: &Path, state_dir: &Path, confine: &Confine) -> Servers {
             }
         };
         eprintln!("neochumbyd: server {app}: {plan}");
-        let listen = manifest_value(&tree.join("apps").join(&app), "listen").unwrap_or_default();
         let s = Server {
-            listen: listen.split(',').filter_map(|p| p.trim().parse().ok()).collect(),
+            listen: manifest.listen.iter().map(|p| p.get()).collect(),
             home: state_dir.join("apps").join(&app),
+            exe: tree.join("apps").join(&app).join(server),
             app,
-            exe,
             state_dir: state_dir.to_path_buf(),
             tree: tree.to_path_buf(),
             plan,
@@ -151,10 +145,10 @@ fn spawn(s: &Server) -> std::io::Result<Child> {
     process::term_with_parent(&mut cmd);
     let mut child = cmd.spawn()?;
     if let Some(out) = child.stdout.take() {
-        confine::log(s.app.clone(), out);
+        confine::log(s.app.to_string(), out);
     }
     if let Some(err) = child.stderr.take() {
-        confine::log(s.app.clone(), err);
+        confine::log(s.app.to_string(), err);
     }
     Ok(child)
 }

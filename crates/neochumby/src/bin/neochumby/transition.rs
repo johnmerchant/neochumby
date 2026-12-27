@@ -687,7 +687,7 @@ mod tests {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         App {
             dir: dir.to_path_buf(),
-            name: "wipes".into(),
+            name: "wipes".parse().unwrap(),
             title: None,
             exec: None,
             color: 0,
@@ -699,7 +699,7 @@ mod tests {
             button: false,
             player: false,
             transition: Some(exe),
-            access: Access::default(),
+            access: Access::NONE,
             font: None,
             tap: Vec::new(),
             frontend: None,
@@ -898,7 +898,7 @@ printf 'A\100' > "{d}/done"
     #[test]
     fn only_an_app_with_a_transition_is_chosen() {
         let dir = scratch("choose");
-        let apps = vec![app(&dir, ""), App { transition: None, name: "home".into(), ..app(&dir, "") }];
+        let apps = vec![app(&dir, ""), App { transition: None, name: "home".parse().unwrap(), ..app(&dir, "") }];
         assert_eq!(choose(&apps, Some(("settings", "wipes"))).map(|a| a.name.as_str()), Some("wipes"));
         assert!(choose(&apps, Some(("settings", "home"))).is_none());
         assert!(choose(&apps, Some(("settings", "gone"))).is_none());

@@ -15,10 +15,10 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use neochumby_proto::manifest::{Manifest, Word};
 #[cfg(target_os = "linux")]
 use neochumby_sys::lockdown;
 use neochumby_wasm::host::{Host, Input};
-use neochumby_wasm::manifest::Manifest;
 use neochumby_wasm::{ADDRESS_SPACE, MAX_PAGES, STACK, TRUSTED_ENV, WASM_ENV};
 
 /// Elsewhere than Linux (a Mac, building the workspace) there's nothing to
@@ -116,14 +116,14 @@ mod devices {
 /// lock-down.
 #[cfg(target_arch = "arm")]
 fn grant_devices(host: &mut Host, manifest: &Manifest) -> Result<(), String> {
-    if manifest.grants("fb") {
+    if manifest.access.has(Word::Fb) {
         let fb = neochumby::fb::Fb::open().map_err(|e| format!("the screen: {e}"))?;
         host.screen = Some(Box::new(devices::Screen565(fb)));
     }
-    if manifest.grants("touch") {
+    if manifest.access.has(Word::Touch) {
         host.touch = Some(Box::new(devices::Touches(neochumby::input::Touchscreen::open(), Default::default())));
     }
-    if manifest.grants("accel") {
+    if manifest.access.has(Word::Accel) {
         let mut a = neochumby::input::Accel::open();
         host.accel = Some(Box::new(move || a.read()));
     }
@@ -134,9 +134,43 @@ fn grant_devices(host: &mut Host, manifest: &Manifest) -> Result<(), String> {
 /// only.
 #[cfg(not(target_arch = "arm"))]
 fn grant_devices(_: &mut Host, manifest: &Manifest) -> Result<(), String> {
-    match ["fb", "touch", "accel"].into_iter().find(|w| manifest.grants(w)) {
+    match [Word::Fb, Word::Touch, Word::Accel].into_iter().find(|w| manifest.access.has(*w)) {
         Some(w) => Err(format!("\"{w}\": there is no {w} here")),
         None => Ok(()),
+    }
+}
+
+/// Connects a frontend to its app's service, now, before the lock-down:
+/// only the app its manifest names, and only if the session says the owner
+/// approved it. Without, it runs, and finds its service closed. In text
+/// mode, its terminal is made raw, so that touches (mouse reports) come as
+/// they are made: the module has no call to do it.
+#[cfg(target_arch = "arm")]
+fn connect_service(host: &mut Host, name: &str, manifest: &Manifest) {
+    let Some(of) = &manifest.frontend else { return };
+    if !manifest.access.has(Word::Fb)
+        && let Err(e) = neochumby_sys::pty::raw(&std::io::stdin())
+    {
+        eprintln!("neochumby-wasm: {name}: raw mode: {e}");
+    }
+    let Some(app) = manifest.service_for(neochumby::service::frontend_of().as_ref()) else {
+        eprintln!("neochumby-wasm: {name}: not approved as {of}'s frontend: no connection to its service");
+        return;
+    };
+    match neochumby::service::connect(app).and_then(|s| s.set_nonblocking(true).map(|()| s)) {
+        Ok(s) => {
+            host.service = Some(Box::new(neochumby_wasm::host::Connection::new(s.into())));
+            eprintln!("neochumby-wasm: {name}: connected to {app}'s service");
+        }
+        Err(e) => eprintln!("neochumby-wasm: {name}: {app}'s service: {e}"),
+    }
+}
+
+/// Elsewhere there are no services.
+#[cfg(not(target_arch = "arm"))]
+fn connect_service(_: &mut Host, name: &str, manifest: &Manifest) {
+    if let Some(of) = &manifest.frontend {
+        eprintln!("neochumby-wasm: {name}: there is no {of} here to be a frontend for");
     }
 }
 
@@ -203,7 +237,10 @@ fn main() -> ExitCode {
     };
     let dir = wasm_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let name = app_name(&dir);
-    let manifest = Manifest::parse(&std::fs::read_to_string(dir.join("manifest")).unwrap_or_default(), &dir);
+    let manifest = match Manifest::read(&dir) {
+        Ok(m) => m,
+        Err(e) => return refuse(&name, &format!("its manifest: {e}")),
+    };
     let trusted = std::env::var(TRUSTED_ENV).as_deref() == Ok("1");
 
     let random: Box<dyn Read> = match File::open("/dev/urandom") {
@@ -218,12 +255,13 @@ fn main() -> ExitCode {
     if let Err(e) = grant_devices(&mut host, &manifest) {
         return refuse(&name, &e);
     }
+    connect_service(&mut host, &name, &manifest);
 
     let wasm = match std::fs::read(&wasm_path) {
         Ok(b) => b,
         Err(e) => return refuse(&name, &format!("{}: {e}", wasm_path.display())),
     };
-    let aot = manifest.aot.as_ref().and_then(|p| std::fs::read(p).ok());
+    let aot = manifest.aot.as_ref().and_then(|a| std::fs::read(dir.join(&a.file)).ok());
     let rt = match neochumby_wamr::Runtime::init() {
         Ok(rt) => rt,
         Err(e) => return refuse(&name, &e.to_string()),
@@ -264,7 +302,7 @@ fn main() -> ExitCode {
         eprintln!("neochumby-wasm: {name}: refused: {why}");
         std::process::exit(2)
     };
-    if manifest.catalog && !locked.seccomp && !trusted {
+    if manifest.catalog.is_some() && !locked.seccomp && !trusted {
         refused("a catalog app runs only on a kernel with seccomp (Linux 5 and later), unless its owner trusts it");
     }
     let mut inst = match loaded.module.instantiate(STACK, MAX_PAGES, Box::new(host)) {

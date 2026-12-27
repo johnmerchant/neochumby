@@ -6,7 +6,9 @@
 //!
 //! 1. reads the app's manifest, and refuses a catalog app anything a
 //!    catalog app is never given ([`grant::catalog_allowed`]);
-//! 2. opens what the app's `access` grants, and nothing else;
+//! 2. opens what the app's `access` grants and, for a frontend its owner
+//!    approved, the one connection to its app's service
+//!    ([`Manifest::service_for`]), and nothing else;
 //! 3. loads the module: its `.aot` if the tree's record says it is this
 //!    `.wasm`'s, compiled for this runner ([`aot`]), else the bytecode, for
 //!    WAMR's fast interpreter;
@@ -24,11 +26,9 @@
 pub mod aot;
 pub mod grant;
 pub mod host;
-pub mod manifest;
 
+use neochumby_proto::manifest::Manifest;
 use neochumby_wamr::{Error, Module, Runtime};
-
-use crate::manifest::Manifest;
 
 /// The variable naming the module to run.
 pub const WASM_ENV: &str = "NEOCHUMBY_WASM";
@@ -72,10 +72,10 @@ pub fn load<'r>(
             "its .wasm isn't WebAssembly bytecode: refused (compiled code is only ever the tree's own .aot)".into()
         );
     }
-    if manifest.catalog {
+    if manifest.catalog.is_some() {
         grant::catalog_allowed(manifest)?;
     }
-    let recorded = aot.map(|b| (b, manifest.aot_key.as_deref(), manifest.aot_sha256.as_deref()));
+    let recorded = aot.zip(manifest.aot.as_ref());
     let (module, interpreted) = match aot::choose(&wasm, recorded) {
         // A compiled module this WAMR can't load after all (its AOT format
         // moved within a release, say) costs speed, not the app.

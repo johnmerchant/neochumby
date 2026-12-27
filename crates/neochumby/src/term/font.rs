@@ -168,6 +168,13 @@ fn unicode_table(table: &[u8], count: usize, psf1: bool) -> HashMap<char, usize>
 mod tests {
     use super::*;
 
+    /// What a manifest may name is what is here.
+    #[test]
+    fn the_fonts_a_manifest_names() {
+        let here: Vec<&str> = BUILTIN.iter().map(|(n, _)| *n).collect();
+        assert_eq!(here, neochumby_proto::manifest::FONTS);
+    }
+
     #[test]
     fn every_size_of_spleen_is_built_in() {
         for (name, w, h) in [

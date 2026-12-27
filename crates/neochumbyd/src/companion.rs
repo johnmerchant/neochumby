@@ -42,7 +42,8 @@ use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use neochumby_proto::{Msg, Session, frame, valid_name};
+use neochumby_proto::manifest::Companion;
+use neochumby_proto::{Msg, Name, Session, frame};
 
 use crate::confine::{self, Confine};
 
@@ -92,36 +93,16 @@ impl Drop for Running {
     }
 }
 
-/// `key`'s value in the manifest of the app in `dir`.
-pub fn manifest_value(dir: &Path, key: &str) -> Option<String> {
-    let m = std::fs::read_to_string(dir.join("manifest")).ok()?;
-    m.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())
-}
-
-/// The binary `app`'s manifest names by `key` (`companion`, `server`):
-/// only a plain name, in the app's own directory.
-pub fn app_binary(tree: &Path, app: &str, key: &str) -> Option<PathBuf> {
-    let dir = tree.join("apps").join(app);
-    let exe = valid_name(app)
-        .then(|| manifest_value(&dir, key))
-        .flatten()
-        .filter(|f| !f.is_empty() && !f.contains('/') && f != "." && f != "..")?;
-    Some(dir.join(exe))
-}
-
 /// Runs `app`'s companion for `chumby` and relays between them until
 /// either goes.
-pub fn run(tree: &Path, state: &Path, confine: &Confine, chumby: &str, app: &str, mut s: Session) -> io::Result<()> {
+pub fn run(tree: &Path, state: &Path, confine: &Confine, chumby: &Name, app: &Name, mut s: Session) -> io::Result<()> {
     let dir = tree.join("apps").join(app);
-    if valid_name(app) && manifest_value(&dir, "companion").as_deref() == Some(neochumby_proto::catalog::COMPANION) {
+    let Some(m) = crate::tree::manifest(&dir) else { return s.send(&Msg::Closed) };
+    let exe = match m.companion {
         // Never an app from the catalog's.
-        if manifest_value(&dir, "source").as_deref() == Some("catalog") {
-            return s.send(&Msg::Closed);
-        }
-        return crate::catalog::chumby::run(tree, state, chumby, s);
-    }
-    let Some(exe) = app_binary(tree, app, "companion") else {
-        return s.send(&Msg::Closed);
+        Some(Companion::Catalog) if m.catalog.is_none() => return crate::catalog::chumby::run(tree, state, chumby, s),
+        Some(Companion::Catalog) | None => return s.send(&Msg::Closed),
+        Some(Companion::File(f)) => dir.join(f),
     };
     let home = state.join("apps").join(app);
     std::fs::create_dir_all(&home)?;
@@ -143,15 +124,14 @@ pub fn run(tree: &Path, state: &Path, confine: &Confine, chumby: &str, app: &str
     let mut cmd = plan.command(&program, state, tree, &home, None)?;
     let home = plan.prepare(&mut cmd, &home)?;
     if wasm {
-        cmd.arg("wasm-companion").arg("--home").arg(&home).arg("--app").arg(app);
-        let dir = tree.join("apps").join(app);
-        if let Some(network) = manifest_value(&dir, "network").filter(|n| !n.is_empty()) {
-            cmd.arg("--network").arg(network);
+        cmd.arg("wasm-companion").arg("--home").arg(&home).arg("--app").arg(app.as_str());
+        if !m.network.is_empty() {
+            cmd.arg("--network").arg(m.network.join(","));
         }
         cmd.arg(&exe);
     }
     let mut child = cmd
-        .env("NEOCHUMBY_CHUMBY", chumby)
+        .env("NEOCHUMBY_CHUMBY", chumby.as_str())
         .env("NEOCHUMBY_STATE", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

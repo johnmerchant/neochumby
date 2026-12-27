@@ -128,9 +128,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use neochumby_proto::Msg;
-use neochumby_proto::dev::{BUTTON_TAP_MS, MAX_HOLD_MS};
+use neochumby_proto::dev::{BUTTON_TAP_MS, Input, MAX_HOLD_MS};
 use neochumby_proto::settings::key;
+use neochumby_proto::{Name, PublicKey};
 
 use state::State;
 
@@ -240,7 +240,7 @@ fn main() {
     if a.command == "keygen" {
         let file = a.operand.clone().unwrap_or_else(|| usage());
         match keygen(file.as_ref()) {
-            Ok(key) => println!("{}", neochumby_proto::hex(&key)),
+            Ok(key) => println!("{key}"),
             Err(e) => fail(format!("{file}: {e}")),
         }
         return;
@@ -254,30 +254,32 @@ fn main() {
     }
     let state = State::open(a.state.clone()).unwrap_or_else(|e| fail(format!("{}: {e}", a.state.display())));
     let operand = || a.operand.clone().unwrap_or_else(|| usage());
+    // The Chumby's, for the commands that take one.
+    let name = || operand().parse::<Name>().unwrap_or_else(|e| fail(format!("{:?}: {e}", operand())));
     let tree_dir = a.tree.clone().unwrap_or_else(|| a.state.join("tree"));
     match a.command.as_str() {
         "serve" => serve(&a, state, confine.expect("chosen for serve")),
         "add" => {
-            let name = operand();
+            let name = name();
             let key = a.setting.clone().unwrap_or_else(|| usage());
-            let key = neochumby_proto::unhex_key(&key).unwrap_or_else(|e| fail(format!("{key}: {e}")));
+            let key: PublicKey = key.parse().unwrap_or_else(|e| fail(format!("{key}: {e}")));
             state.add(&name, &key, a.replace).unwrap_or_else(|e| fail(e));
             let server = state.public_key().unwrap_or_else(|e| fail(format!("identity: {e}")));
             if let Some(address) = &a.address {
                 println!("server={address}");
             }
-            println!("api_port={}", a.api.rsplit(':').next().unwrap_or_default());
-            println!("server_key={}", neochumby_proto::hex(&server));
+            let port = a.api.rsplit(':').next().and_then(|p| p.parse::<std::num::NonZeroU16>().ok());
+            println!("api_port={}", port.unwrap_or_else(|| fail(format!("--api {}: no port", a.api))));
+            println!("server_key={server}");
         }
         "list" => {
             let (starts, players) = (tree::start_apps(&tree_dir), tree::players(&tree_dir));
             for (name, key) in state.pairs().unwrap_or_else(|e| fail(e)) {
-                let pairs: Vec<String> = state.config(&name).iter().map(|(k, v)| format!("{k}={v}")).collect();
-                println!("chumby   {name}  {key}  {}", pairs.join(" "));
                 let settings = state.settings(&name);
+                println!("chumby   {name}  {key}  {}", settings.to_string().trim_end().replace('\n', " "));
                 let notes = [
-                    tree::start_note(&name, settings.start.as_deref(), &starts),
-                    tree::player_note(&name, settings.player.as_deref(), &players),
+                    tree::start_note(&name, settings.start.as_ref(), &starts),
+                    tree::player_note(&name, settings.player.as_ref(), &players),
                 ];
                 for note in notes.into_iter().flatten() {
                     println!("         {note}");
@@ -309,28 +311,29 @@ fn main() {
                 operand()
             );
         }
-        "forget" => state.forget(&operand()).unwrap_or_else(|e| fail(e)),
+        "forget" => state.forget(&name()).unwrap_or_else(|e| fail(e)),
         "set" => {
             let setting = a.setting.clone().unwrap_or_else(|| usage());
             let (key, value) = setting.split_once('=').unwrap_or_else(|| usage());
-            state.set(&operand(), key, value).unwrap_or_else(|e| fail(e));
+            let name = name();
+            state.set(&name, key, value).unwrap_or_else(|e| fail(e));
+            let settings = state.settings(&name);
             if key == key::START {
                 let starts = tree::start_apps(&tree_dir);
-                if !value.is_empty() && !starts.iter().any(|s| s == value) {
+                if settings.start.is_some_and(|s| !starts.contains(&s)) {
                     eprintln!("neochumbyd: {value} isn't a start app in the tree; the Chumby will open {}", tree::HOME);
                 }
                 println!("{}", tree::hint(&starts));
             }
             if key == key::PLAYER {
                 let players = tree::players(&tree_dir);
-                if let Some(note) = tree::player_note(&operand(), Some(value).filter(|v| !v.is_empty()), &players) {
+                if let Some(note) = tree::player_note(&name, settings.player.as_ref(), &players) {
                     eprintln!("neochumbyd: {note}");
                 }
                 println!("{}", tree::player_hint(&players));
             }
             if key == key::DEV {
-                let name = operand();
-                if state.settings(&name).dev {
+                if settings.dev {
                     println!("{name} now takes taps and button presses from here (`neochumbyd tap`, `button`)");
                 } else {
                     println!("{name} takes no taps or button presses from here");
@@ -339,7 +342,7 @@ fn main() {
         }
         "manifest" => manifest(&a),
         "log" => {
-            let name = paired(&state, &operand());
+            let name = paired(&state, name());
             let mut out = std::io::stdout().lock();
             let r = if a.follow {
                 dev::follow(&a.state, &name, &mut out, || false)
@@ -349,7 +352,7 @@ fn main() {
             r.unwrap_or_else(|e| fail(format!("{name}: {e}")));
         }
         "sync" => {
-            let name = paired(&state, &operand());
+            let name = paired(&state, name());
             match dev::sync(&a.state, &name, LINK_WAIT).unwrap_or_else(|e| fail(format!("{name}: {e}"))) {
                 dev::Synced::Done(what) => println!("{name}: {what}"),
                 dev::Synced::NeedsRestart(why) => {
@@ -359,12 +362,12 @@ fn main() {
             }
         }
         "restart" => {
-            let name = paired(&state, &operand());
+            let name = paired(&state, name());
             dev::restart(&a.state, &name, LINK_WAIT).unwrap_or_else(|e| fail(e));
             println!("{name}: restarting");
         }
         "shot" => {
-            let name = paired(&state, &operand());
+            let name = paired(&state, name());
             let out = a.setting.clone().unwrap_or_else(|| usage());
             dev::shot(&a.state, &name, out.as_ref(), LINK_WAIT).unwrap_or_else(|e| fail(e));
             println!("{out}");
@@ -374,16 +377,16 @@ fn main() {
             mcp::run(&server, std::io::stdin().lock(), std::io::stdout().lock()).unwrap_or_else(|e| fail(e));
         }
         "tap" | "button" => {
-            let name = paired(&state, &operand());
-            let msgs = input(&a).unwrap_or_else(|e| fail(e));
+            let name = paired(&state, name());
+            let inputs = input(&a).unwrap_or_else(|e| fail(e));
             if !state.settings(&name).dev {
                 fail(dev::input_off(&name));
             }
-            for (i, m) in msgs.iter().enumerate() {
-                if i > 0 {
+            for (n, i) in inputs.into_iter().enumerate() {
+                if n > 0 {
                     std::thread::sleep(Duration::from_millis(BUTTON_TAP_MS));
                 }
-                dev::input(&a.state, &name, m, LINK_WAIT).unwrap_or_else(|e| fail(e));
+                dev::input(&a.state, &name, i, LINK_WAIT).unwrap_or_else(|e| fail(e));
             }
             println!("{name}: {}", a.rest.join(" "));
         }
@@ -400,7 +403,7 @@ fn main() {
 }
 
 /// What `tap` or `button` asks of the Chumby, in order.
-fn input(a: &Args) -> Result<Vec<Msg>, String> {
+fn input(a: &Args) -> Result<Vec<Input>, String> {
     let n = |s: &str, most: u16, what: &str| match s.parse::<u16>() {
         Ok(v) if v <= most => Ok(v),
         _ => Err(format!("{what} is 0 to {most}, not {s}")),
@@ -409,16 +412,16 @@ fn input(a: &Args) -> Result<Vec<Msg>, String> {
     let (w, h) = (320, 240);
     match (a.command.as_str(), &a.rest[..]) {
         ("tap", [x, y]) => {
-            let hold_ms = match &a.hold {
+            let ms = match &a.hold {
                 Some(ms) => n(ms, MAX_HOLD_MS, "--hold")?,
                 None => TAP_MS,
             };
-            Ok(vec![Msg::Tap { x: n(x, w - 1, "X")?, y: n(y, h - 1, "Y")?, hold_ms }])
+            Ok(vec![Input::Tap { x: n(x, w - 1, "X")?, y: n(y, h - 1, "Y")?, hold: ms.try_into()? }])
         }
         ("button", [b]) if a.hold.is_none() => match b.as_str() {
-            "press" => Ok(vec![Msg::Button { down: true }]),
-            "release" => Ok(vec![Msg::Button { down: false }]),
-            "tap" => Ok(vec![Msg::Button { down: true }, Msg::Button { down: false }]),
+            "press" => Ok(vec![Input::Button { down: true }]),
+            "release" => Ok(vec![Input::Button { down: false }]),
+            "tap" => Ok(vec![Input::Button { down: true }, Input::Button { down: false }]),
             _ => usage(),
         },
         _ => usage(),
@@ -441,13 +444,13 @@ fn manifest(a: &Args) {
     if let Err(e) = neochumby_sync::manifest::validate(&m, &neochumby_sync::LIMITS) {
         eprintln!("a Chumby would refuse this tree: {e}");
     }
-    eprintln!("digest {}", neochumby_proto::hex(&neochumby_sync::manifest::digest(&m)));
+    eprintln!("digest {}", neochumby_sync::manifest::digest(&m));
 }
 
 /// A new key in `file`, written there and nowhere else, and synced: its
 /// public half. If `file` is there, its key's public half, and nothing is
 /// written: a stick made again keeps its identity.
-fn keygen(file: &std::path::Path) -> std::io::Result<neochumby_proto::PublicKey> {
+fn keygen(file: &std::path::Path) -> std::io::Result<PublicKey> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Ok(s) = std::fs::read_to_string(file) {
@@ -467,11 +470,11 @@ fn keygen(file: &std::path::Path) -> std::io::Result<neochumby_proto::PublicKey>
 }
 
 /// `name`, if a Chumby is registered under it.
-fn paired(state: &State, name: &str) -> String {
-    if !state.pairs().unwrap_or_else(|e| fail(e)).iter().any(|(n, _)| n == name) {
+fn paired(state: &State, name: Name) -> Name {
+    if !state.pairs().unwrap_or_else(|e| fail(e)).iter().any(|(n, _)| *n == name) {
         fail(format!("no Chumby registered as {name}"));
     }
-    name.to_string()
+    name
 }
 
 fn serve(a: &Args, state: State, confine: confine::Confine) {
@@ -482,12 +485,7 @@ fn serve(a: &Args, state: State, confine: confine::Confine) {
     let identity = state.identity().unwrap_or_else(|e| fail(format!("identity: {e}")));
     state.publish_key(&identity.public()).unwrap_or_else(|e| fail(format!("identity.pub: {e}")));
     let tree = a.tree.clone().unwrap_or_else(|| a.state.join("tree"));
-    eprintln!(
-        "neochumbyd: syncing {}, the API on {}; key {}",
-        tree.display(),
-        a.api,
-        neochumby_proto::hex(&identity.public())
-    );
+    eprintln!("neochumbyd: syncing {}, the API on {}; key {}", tree.display(), a.api, identity.public());
 
     // Made now, so the owner can read it before the web page asks.
     state.owner_token().unwrap_or_else(|e| fail(format!("owner token: {e}")));

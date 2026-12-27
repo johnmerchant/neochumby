@@ -32,7 +32,10 @@ neochumbyd delivered.
   socket before it runs any app and hands it to the service, so no app
   can take another's name, and a frontend takes only a socket the
   session made. With jails off (the emulator) every app is one user, and
-  nothing tells them apart.
+  nothing tells them apart. A frontend built as WebAssembly needs the same
+  approval: the wasm runner makes its one connection, to the app its
+  manifest names, before it locks itself down, and nothing can open
+  another after. An app from the catalog is never a frontend.
 - **The jail refuses page-zero ELFs.** An ARM ELF with a `PT_LOAD`
   below `0x1000`, or one that needs an interpreter, is refused, as is one
   hidden among the app directory's executable files. One interpreter is allowed: the tree's own musl, which the jail
@@ -247,8 +250,8 @@ neochumbyd delivered.
   bounds checks on. wamrc runs in a scratch directory with time, CPU and
   memory limits, and no network where the kernel lets a user make a
   network namespace. It refuses the access words `root`, `system`,
-  `terminal`, `logs` and `network`: a catalog app's network belongs to its
-  companion, host by host. Before anything is written it shows the owner
+  `terminal`, `logs`, `storage` and `network`: a catalog app's network belongs
+  to its companion, host by host. Before anything is written it shows the owner
   what the app asks for, and the owner approves exactly that, access words
   and hosts.
 - **Installs, removals and the update setting are the owner's,** through

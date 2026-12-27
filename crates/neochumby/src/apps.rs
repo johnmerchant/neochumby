@@ -1,42 +1,7 @@
 //! The apps in the tree: each a directory apps/<name>/ holding a `manifest`
-//! of key=value lines, file names relative to the app's directory:
-//!
-//!   title=DOOM                 listed in app lists; opens `exec`
-//!   exec=neochumby-doom        runs full-screen, in front, when opened
-//!   color=dc281e               (its color, hex RGB; optional; `colour`,
-//!                              from older trees, is read too)
-//!   service=neochumby-airplay  runs in the background while neochumby does
-//!   companion=...              its server half, which neochumbyd runs
-//!                              for each Chumby
-//!   server=...                 its half that runs once on the server for
-//!                              all Chumbys, which neochumbyd starts (not
-//!                              read here, nor are access= and listen=)
-//!   neochumbyd=required        needs a paired neochumbyd (or `optional`:
-//!                              uses one when there is one; absent: never)
-//!   start=true                 may be the start app (see the session)
-//!   interrupt=false            no service may replace it in front (games)
-//!   button=true                gets the top button while in front (games)
-//!   access=fb,touch            what it reaches beyond its jail (absent:
-//!                              nothing; neochumby-manifest lists the words)
-//!   player=true                a player: may be the default one, opened
-//!                              by MUSIC buttons; its service takes `pause`
-//!                              and `resume` (see the session)
-//!   font=spleen-8x16           its terminal's font, in text mode (below)
-//!   tap=q                      what a tap types, in text mode, while the
-//!                              program hasn't asked for the mouse: \n, \r,
-//!                              \t, \e, \\ and \xHH for what a line can't
-//!                              hold
-//!   frontend=airplay           it shows another app (its service), in its
-//!                              place, once the owner approves
-//!                              (neochumby::service)
-//!   wasm=neochumby-x.wasm      in place of exec: a WebAssembly module, run
-//!                              in front by the tree's neochumby-wasm, with
-//!                              aot=, aot-key= and aot-sha256= for its
-//!                              compiled code (neochumby_wasm::aot)
-//!   source=catalog             installed from the catalog: untrusted
-//!   transition=neochumby-wipe  animates the switch from one app to the
-//!                              next, when `transition=` names this app
-//!                              (see the session)
+//! ([`neochumby_proto::manifest::Manifest`]: the same reader and writer at
+//! both ends), file names relative to the app's directory. An app whose
+//! manifest isn't one is logged and left out.
 //!
 //! An app may have any of these. The session (neochumby) and the apps
 //! agree on the tree through NEOCHUMBY_ROOT.
@@ -46,25 +11,21 @@
 //! session shows on the screen (neochumby::term), with touches arriving on
 //! stdin. With `fb`, it has the framebuffer and draws on it itself.
 
+use std::io;
 use std::path::{Path, PathBuf};
+
+use neochumby_proto::Name;
+use neochumby_proto::manifest::{self, Manifest};
+pub use neochumby_proto::manifest::{Access, Font, Needs, Word};
 
 use crate::conf;
 use crate::fb::rgb;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Needs {
-    Nothing,
-    /// Uses a neochumbyd when the Chumby is paired with one.
-    Optional,
-    /// Only on a Chumby paired with a neochumbyd.
-    Required,
-}
 
 #[derive(Clone, Debug)]
 pub struct App {
     /// apps/<name>/ in the tree; `name` is how neochumbyd knows it.
     pub dir: PathBuf,
-    pub name: String,
+    pub name: Name,
     pub title: Option<String>,
     pub exec: Option<PathBuf>,
     pub color: u16,
@@ -95,14 +56,14 @@ pub struct App {
     pub access: Access,
     /// Its terminal's font in text mode, as its manifest names it: a
     /// built-in font, or a PSF file in its directory (term::font).
-    pub font: Option<String>,
+    pub font: Option<Font>,
     /// What a tap types in text mode while the program hasn't asked for
     /// the mouse.
     pub tap: Vec<u8>,
     /// The app it shows, as a frontend (`frontend=airplay`): with the
     /// owner's approval it reaches that app's service (neochumby::service)
     /// and is opened in its place.
-    pub frontend: Option<String>,
+    pub frontend: Option<Name>,
     /// Its front is a WebAssembly module (`wasm=`), which the tree's runner
     /// (neochumby-wasm) runs: `exec` is then the runner.
     pub wasm: Option<PathBuf>,
@@ -120,58 +81,6 @@ pub const WASM_RUNNER: &str = "neochumby-wasm";
 pub const WASM_ENV: &str = "NEOCHUMBY_WASM";
 pub const WASM_TRUSTED_ENV: &str = "NEOCHUMBY_WASM_TRUSTED";
 
-/// An app's `access`: what the session gives it beyond its own directory
-/// and a /tmp of its own. Each is false unless the manifest lists it.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Access {
-    /// /dev/fb0, for its exec only, in place of a terminal: it draws the
-    /// screen itself.
-    pub fb: bool,
-    /// The touchscreen and its calibration, for its exec only.
-    pub touch: bool,
-    /// /dev/dsp and the speaker's handover.
-    pub speaker: bool,
-    /// The accelerometer.
-    pub accel: bool,
-    /// /proc, /sys and /etc.
-    pub system: bool,
-    /// Internet sockets, and /etc/resolv.conf and /etc/hosts.
-    pub network: bool,
-    /// /dev/ptmx and /dev/pts.
-    pub terminal: bool,
-    /// A directory of its own, kept on the stick, lasting across boots, shared by its
-    /// exec and its service (NEOCHUMBY_STORAGE).
-    pub storage: bool,
-    /// The Chumby's logs, read-only.
-    pub logs: bool,
-    /// No jail: root, as the session.
-    pub root: bool,
-}
-
-impl Access {
-    /// From the manifest's comma-separated value; a word it doesn't know
-    /// grants nothing.
-    pub fn parse(s: &str) -> Access {
-        let mut a = Access::default();
-        for w in s.split(',').map(str::trim) {
-            match w {
-                "fb" => a.fb = true,
-                "touch" => a.touch = true,
-                "speaker" => a.speaker = true,
-                "accel" => a.accel = true,
-                "system" => a.system = true,
-                "network" => a.network = true,
-                "terminal" => a.terminal = true,
-                "storage" => a.storage = true,
-                "logs" => a.logs = true,
-                "root" => a.root = true,
-                _ => {}
-            }
-        }
-        a
-    }
-}
-
 impl App {
     /// Whether it can run here: what it needs of a neochumbyd it has.
     pub fn runnable(&self) -> bool {
@@ -181,7 +90,7 @@ impl App {
     /// Whether its exec runs in text mode, on a terminal the session
     /// shows: unless it draws the screen itself (`fb`), root or not.
     pub fn text(&self) -> bool {
-        !self.access.fb
+        !self.access.has(Word::Fb)
     }
 
     /// Whether this Chumby's owner trusts it: named in `trusted`, app names
@@ -190,83 +99,45 @@ impl App {
     /// kernel without seccomp, the runner runs a catalog app only
     /// if it is trusted.
     pub fn trusted(&self) -> bool {
-        let list = conf::get(crate::settings::SETTINGS, "trusted").or_else(|| conf::get(conf::CONF, "trusted"));
-        list.is_some_and(|l| l.split(':').any(|n| n == self.name))
+        let server = conf::settings(crate::settings::SETTINGS).trusted;
+        let list = if server.is_empty() { conf::settings(conf::CONF).trusted } else { server };
+        list.contains(&self.name)
     }
 }
 
-/// A manifest's `tap`, its escapes undone: \n, \r, \t, \e, \\ and \xHH.
-/// An escape it doesn't know stays as it is.
-pub fn unescape(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let hex = || std::str::from_utf8(b.get(i + 2..i + 4)?).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
-        let (byte, len) = match (b[i], b.get(i + 1)) {
-            (b'\\', Some(b'n')) => (b'\n', 2),
-            (b'\\', Some(b'r')) => (b'\r', 2),
-            (b'\\', Some(b't')) => (b'\t', 2),
-            (b'\\', Some(b'e')) => (0x1b, 2),
-            (b'\\', Some(b'\\')) => (b'\\', 2),
-            (b'\\', Some(b'x')) if hex().is_some() => (hex().unwrap_or_default(), 4),
-            (c, _) => (c, 1),
-        };
-        out.push(byte);
-        i += len;
-    }
-    out
-}
-
-fn parse_color(s: &str) -> Option<u16> {
-    let v = u32::from_str_radix(s.trim_start_matches('#'), 16).ok()?;
-    Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
-}
-
-/// The app in `dir`, from its manifest.
-pub fn load(dir: &Path) -> Option<App> {
-    let manifest = std::fs::read_to_string(dir.join("manifest")).ok()?;
-    let field = |k: &str| {
-        manifest
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(key, _)| key.trim() == k)
-            .map(|(_, v)| v.trim().to_string())
-    };
-    let file = |k: &str| field(k).filter(|f| !f.is_empty()).map(|f| dir.join(f));
-    let wasm = file("wasm");
-    let catalog = field("source").as_deref() == Some("catalog");
-    let mut access = field("access").map(|a| Access::parse(&a)).unwrap_or_default();
-    if catalog {
-        (access.root, access.system, access.terminal, access.logs, access.network) =
-            (false, false, false, false, false);
-    }
+/// The app in `dir`, from its manifest: [`io::ErrorKind::NotFound`] if it
+/// has none, and [`io::ErrorKind::InvalidData`] if it isn't one, or `dir`'s
+/// name isn't an app's.
+pub fn load(dir: &Path) -> io::Result<App> {
+    let m = Manifest::read(dir)?;
+    let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name: Name = name.parse().map_err(|e| bad(format!("{name:?}: {e}")))?;
+    m.check(&name).map_err(bad)?;
+    let file = |f: Option<manifest::FileName>| f.map(|f| dir.join(f));
+    let wasm = file(m.wasm);
     // A wasm app's front is the runner, from the tree (apps/<name>/../..).
     let runner = || Some(dir.parent()?.parent()?.join(WASM_RUNNER));
-    Some(App {
+    Ok(App {
         dir: dir.to_path_buf(),
-        name: dir.file_name()?.to_string_lossy().into_owned(),
-        title: field("title"),
-        exec: file("exec").or_else(|| wasm.as_ref().and_then(|_| runner())),
-        color: field("color").or_else(|| field("colour")).and_then(|c| parse_color(&c)).unwrap_or(rgb(220, 160, 40)),
-        service: file("service"),
-        companion: field("companion").is_some_and(|c| !c.is_empty()),
-        needs: match field("neochumbyd").as_deref() {
-            Some("required") => Needs::Required,
-            Some("optional") => Needs::Optional,
-            _ => Needs::Nothing,
-        },
-        start: field("start").as_deref() == Some("true"),
-        interrupt: field("interrupt").as_deref() != Some("false"),
-        button: field("button").as_deref() == Some("true"),
-        player: field("player").as_deref() == Some("true"),
-        transition: file("transition"),
-        access,
-        font: field("font").filter(|f| !f.is_empty()),
-        tap: field("tap").map(|t| unescape(&t)).unwrap_or_default(),
-        frontend: field("frontend").filter(|f| neochumby_proto::valid_name(f)),
+        name,
+        title: m.title,
+        exec: file(m.exec).or_else(|| wasm.as_ref().and_then(|_| runner())),
+        color: m.color.map_or(rgb(220, 160, 40), |c| rgb(c.r, c.g, c.b)),
+        service: file(m.service),
+        companion: m.companion.is_some(),
+        needs: m.needs,
+        start: m.start,
+        interrupt: m.interrupt,
+        button: m.button,
+        player: m.player,
+        transition: file(m.transition),
+        access: if m.catalog.is_some() { m.access.for_catalog() } else { m.access },
+        font: m.font,
+        tap: m.tap,
+        frontend: m.frontend,
         wasm,
-        catalog,
+        catalog: m.catalog.is_some(),
     })
 }
 
@@ -289,26 +160,26 @@ pub fn exe() -> Option<PathBuf> {
     })
 }
 
-/// Every app in the tree, in name order.
+/// Every app in the tree, in name order. One that can't be read is logged
+/// and left out; a directory without a manifest is no app.
 pub fn all(root: &Path) -> Vec<App> {
     let mut dirs: Vec<PathBuf> =
         std::fs::read_dir(root.join("apps")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     dirs.sort();
-    dirs.iter().filter_map(|d| load(d)).collect()
+    let app = |d: &PathBuf| match load(d) {
+        Ok(app) => Some(app),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("neochumby: {}: {e}; left out", d.display());
+            None
+        }
+    };
+    dirs.iter().filter_map(app).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn taps_unescaped() {
-        assert_eq!(unescape("q"), b"q");
-        assert_eq!(unescape(r"\n"), b"\n");
-        assert_eq!(unescape(r"\e[A\x03\\\t\r"), b"\x1b[A\x03\\\t\r");
-        // Not escapes: left as they are.
-        assert_eq!(unescape(r"\q\x0g\"), br"\q\x0g\");
-    }
 
     #[test]
     fn text_mode_unless_it_draws() {
@@ -323,9 +194,34 @@ mod tests {
             let app = load(&dir.join(name)).unwrap();
             assert_eq!(app.text(), text, "{name}");
             if text {
-                assert_eq!((app.font.as_deref(), app.tap.as_slice()), (Some("spleen-6x12"), &b"\n"[..]));
+                assert_eq!((app.font, app.tap.as_slice()), (Some(Font::Builtin("spleen-6x12")), &b"\n"[..]));
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_apps_with_a_manifest_that_is_one() {
+        let root = std::env::temp_dir().join(format!("neochumby-apps-all-{}", std::process::id()));
+        for (name, manifest) in [
+            ("good", Some("title=Good\nexec=x\n")),
+            ("bad-word", Some("exec=x\naccess=fb,everything\n")),
+            ("bad-key", Some("exec=x\nexce=y\n")),
+            ("Bad Name", Some("exec=x\n")),
+            ("store", Some("wasm=x.wasm\naccess=fb,network\nsource=catalog\ncrate=neochumby-store@1.0.0\n")),
+            ("none", None),
+        ] {
+            let dir = root.join("apps").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(m) = manifest {
+                std::fs::write(dir.join("manifest"), m).unwrap();
+            }
+        }
+        let all = all(&root);
+        assert_eq!(all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["good", "store"]);
+        // From the catalog: never the network, whatever its manifest says.
+        assert_eq!(all[1].access, Access::NONE.with(Word::Fb));
+        assert_eq!(all[1].exec, Some(root.join(WASM_RUNNER)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -14,8 +14,10 @@
 //! tear, leaving only NAME.new; [`read_state`] takes that too.
 
 use std::io;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
+use neochumby_proto::{MAX_NAME, Name, PublicKey, Settings};
 use neochumby_sync::disk::{Disk, RealDisk};
 
 /// Where the stock firmware, and so ncinit, mounts a stick.
@@ -81,23 +83,55 @@ pub fn get(path: &str, key: &str) -> Option<String> {
         .filter(|v| valid_value(v))
 }
 
+/// The settings in a conf file: the keys an owner may set there as on
+/// neochumbyd (`start`, `trusted`, ...). A line that isn't one is logged and
+/// left out. Empty without the file.
+pub fn settings(path: &str) -> Settings {
+    let (settings, wrong) = Settings::parse(&read_state(path).unwrap_or_default());
+    for w in wrong {
+        eprintln!("neochumby: {path}: {w}");
+    }
+    settings
+}
+
+/// The neochumbyd's port, unless `api_port` says another.
+const API_PORT: NonZeroU16 = NonZeroU16::new(7340).unwrap();
+
 /// The neochumbyd this stick is paired with.
 pub struct Paired {
     pub server: String,
-    pub api_port: u16,
-    /// Its public key, hex.
-    pub server_key: String,
+    pub api_port: NonZeroU16,
+    pub server_key: PublicKey,
     /// This Chumby's private key, as neochumby-proto keeps it.
     pub secret: String,
 }
 
+/// The pairing on the stick: None without one, or if it can't be used, which
+/// is logged.
 pub fn paired() -> Option<Paired> {
-    Some(Paired {
-        server: get(CONF, "server")?,
-        api_port: get(CONF, "api_port").and_then(|p| p.parse().ok()).unwrap_or(7340),
-        server_key: get(CONF, "server_key")?,
-        secret: read_state(KEY)?.trim().to_string(),
-    })
+    let secret = read_state(KEY)?.trim().to_string();
+    let key = get(CONF, "server_key")?;
+    match Paired::new(get(CONF, "server")?, get(CONF, "api_port"), &key, secret) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("neochumby: {CONF}: {e}; not paired");
+            None
+        }
+    }
+}
+
+impl Paired {
+    fn new(server: String, api_port: Option<String>, server_key: &str, secret: String) -> Result<Paired, String> {
+        Ok(Paired {
+            server,
+            api_port: match api_port {
+                Some(p) => p.parse().map_err(|_| format!("api_port={p}: not a port"))?,
+                None => API_PORT,
+            },
+            server_key: server_key.parse().map_err(|e| format!("server_key: {e}"))?,
+            secret,
+        })
+    }
 }
 
 /// key=value lines from pairs whose values are all [`valid_value`].
@@ -116,26 +150,30 @@ pub fn render(pairs: &[(&str, String)]) -> io::Result<String> {
 /// owner set it in the stock settings (/psp/hostname, handed over), else the
 /// kernel's host name unless unset ("(none)"), else "chumby"; lower case, '_'
 /// for anything else, at most 32.
-pub fn name() -> String {
+pub fn name() -> Name {
     get(CONF, "name")
-        .map(|n| sanitise_name(&n))
         .into_iter()
         .chain(
             ["/psp/hostname", "/proc/sys/kernel/hostname"]
                 .iter()
                 .filter_map(|p| std::fs::read_to_string(p).ok())
-                .map(|raw| sanitise_name(raw.trim())),
+                .map(|raw| raw.trim().to_string()),
         )
-        .find(|n| !n.is_empty() && n != "_none_")
-        .unwrap_or_else(|| "chumby".into())
+        .chain(["chumby".to_string()])
+        .find_map(|raw| sanitise_name(&raw))
+        .expect("\"chumby\" is a name")
 }
 
-fn sanitise_name(raw: &str) -> String {
-    raw.chars()
+/// `raw` as a name; None if nothing is left of it, or it is the kernel's
+/// "(none)".
+fn sanitise_name(raw: &str) -> Option<Name> {
+    let s: String = raw
+        .chars()
         .map(|c| c.to_ascii_lowercase())
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .take(32)
-        .collect()
+        .take(MAX_NAME)
+        .collect();
+    s.parse().ok().filter(|n| *n != "_none_")
 }
 
 #[cfg(test)]
@@ -163,8 +201,27 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(super::sanitise_name("Kitchen Chumby!"), "kitchen_chumby_");
-        assert_eq!(super::sanitise_name("(none)"), "_none_");
-        assert_eq!(super::sanitise_name(&"x".repeat(40)).len(), 32);
+        let name = |raw: &str| sanitise_name(raw).map(String::from);
+        assert_eq!(name("Kitchen Chumby!").as_deref(), Some("kitchen_chumby_"));
+        assert_eq!(name("(none)"), None);
+        assert_eq!(name(""), None);
+        assert_eq!(name(&"x".repeat(40)).map(|n| n.len()), Some(MAX_NAME));
+        assert_eq!(name("chumby").as_deref(), Some("chumby"));
+    }
+
+    #[test]
+    fn a_pairing_is_whole_or_none() {
+        let key = "ab".repeat(32);
+        let new = |port: Option<&str>, key: &str| {
+            Paired::new("10.0.0.2".into(), port.map(String::from), key, String::new()).map(|p| p.api_port.get())
+        };
+        assert_eq!(new(None, &key), Ok(7340));
+        assert_eq!(new(Some("8000"), &key), Ok(8000));
+        for port in ["0", "65536", "-1", "http"] {
+            assert!(new(Some(port), &key).is_err(), "{port}");
+        }
+        for key in ["", "ab", &"AB".repeat(32), &"zz".repeat(32)] {
+            assert!(new(None, key).is_err(), "{key}");
+        }
     }
 }

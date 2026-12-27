@@ -22,6 +22,9 @@ unsafe extern "C" {
     fn sleep_ms(ms: u32);
     fn log(s: *const u8, len: u32);
     fn request(s: *const u8, len: u32) -> i32;
+    fn service_read(out: *mut u8, len: u32) -> i32;
+    fn service_write(b: *const u8, len: u32) -> i32;
+    fn service_wait(timeout_ms: i32) -> i32;
 }
 
 /// The screen's width and height, packed: width in the high 16 bits.
@@ -104,4 +107,28 @@ pub fn ask(s: &str) -> bool {
     // SAFETY: the host reads exactly `s.len()` bytes from `s`, a live
     // string, and checks them against the module's memory.
     unsafe { request(s.as_ptr(), s.len() as u32) == 0 }
+}
+
+/// Reads what has come from a frontend's service into `out`, without
+/// waiting: how many bytes, 0 once it has closed, -1 if none have come.
+pub fn service_recv(out: &mut [u8]) -> i32 {
+    // SAFETY: the host writes at most `out.len()` bytes to `out`, a live,
+    // exclusively borrowed slice, and checks them against the module's
+    // memory.
+    unsafe { service_read(out.as_mut_ptr(), out.len() as u32) }
+}
+
+/// Writes what there's room for of `b` to a frontend's service, without
+/// waiting: how many bytes, 0 once it has closed, -1 if there's no room.
+pub fn service_send(b: &[u8]) -> i32 {
+    // SAFETY: the host reads at most `b.len()` bytes from `b`, a live
+    // slice, and checks them against the module's memory.
+    unsafe { service_write(b.as_ptr(), b.len() as u32) }
+}
+
+/// Waits up to `timeout_ms` (forever if negative) for stdin (1) or a
+/// frontend's service (2) to have something to read, or to close.
+pub fn service_poll(timeout_ms: i32) -> i32 {
+    // SAFETY: plain integers only.
+    unsafe { service_wait(timeout_ms) }
 }

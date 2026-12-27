@@ -56,7 +56,7 @@ fn cover(n: usize) -> Cover {
             bytes.extend_from_slice(&px(x, y).to_le_bytes());
         }
     }
-    Cover { width: COVER_SIDE, height: COVER_SIDE, rgb565: bytes }
+    Cover::new(COVER_SIDE, COVER_SIDE, bytes).expect("a whole cover")
 }
 
 struct Standin {

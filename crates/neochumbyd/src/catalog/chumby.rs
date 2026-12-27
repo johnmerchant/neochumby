@@ -34,12 +34,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use neochumby_proto::catalog::{self as wire, Answer, Ask, MAX_DESCRIPTION, PAGE, cut};
-use neochumby_proto::{Msg, Session, channel, valid_name};
+use neochumby_proto::catalog::{self as wire, Answer, Ask, MAX_DESCRIPTION, PAGE, Release, Standing, Verdict, cut};
+use neochumby_proto::manifest::{Access, Word};
+use neochumby_proto::{Manifest, Msg, Name, Session, channel};
 
 use super::discover::{self, Listing};
 use super::http::Http;
-use super::install::{self, ALLOWED, Plan, Spec, WASM_LIMIT, prepare};
+use super::install::{self, Plan, Spec, WASM_LIMIT, prepare};
 use super::wamrc::Wamrc;
 use super::{is_bytecode, sha256, update};
 
@@ -114,7 +115,7 @@ struct Waiting {
 
 enum Work {
     Install(Box<Plan>),
-    Remove { app: String },
+    Remove { app: Name },
 }
 
 impl Drop for Service {
@@ -133,14 +134,14 @@ impl Service {
     pub fn ask(&mut self, a: Ask) -> Vec<Answer> {
         match a {
             Ask::List { from } => vec![Answer::Page(self.page(from))],
-            Ask::Details { krate, version } => {
-                vec![match self.details(&krate, &version) {
+            Ask::Details(release) => {
+                vec![match self.details(release) {
                     Ok(d) => Answer::Details(Box::new(d)),
                     Err(e) => Answer::Failed(e),
                 }]
             }
-            Ask::Install { krate, version, access, network } => self.install(&krate, &version, &access, &network),
-            Ask::Remove { app } => self.remove(&app),
+            Ask::Install { release, access, network } => self.install(release, access, &network),
+            Ask::Remove { app } => self.remove(app),
             Ask::Cancel => {
                 self.withdraw();
                 Vec::new()
@@ -186,10 +187,7 @@ impl Service {
             .iter()
             .skip(from as usize)
             .take(PAGE as usize)
-            .map(|l| {
-                let known = Spec::parse(&l.spec()).ok().and_then(|s| self.known(&s));
-                listing(l, known.as_ref())
-            })
+            .map(|l| listing(l, self.known(&l.spec()).as_ref()))
             .collect();
         wire::Page {
             fetched_at: cache.fetched_at,
@@ -201,33 +199,37 @@ impl Service {
         }
     }
 
-    /// The details of `krate`@`version`, as kept, or looked up now, and
+    /// The details of `release`, as kept, or looked up now, and
     /// then as they stand against the tree.
-    fn details(&self, krate: &str, version: &str) -> Result<wire::Details, String> {
-        let spec = Spec::parse(&format!("crate:{krate}@{version}"))?;
+    fn details(&self, release: Release) -> Result<wire::Details, String> {
+        let spec = Spec(release);
         self.listed(&spec)?;
         let mut d = match self.known(&spec) {
             // Unsigned when last looked up: its author may have signed it.
-            Some(d) if !unsigned(&d) => d,
+            Some(d) if d.verdict.standing() != Standing::Unsigned => d,
             known if !may_look_up(&self.chumby) => known.ok_or("Too many apps looked up: try again in a minute.")?,
             _ => look_up_one(&self.http, &self.state, &spec)?,
         };
         if let Some(l) =
-            discover::load(&self.state).ok().flatten().and_then(|c| c.apps.into_iter().find(|l| l.name == krate))
+            discover::load(&self.state).ok().flatten().and_then(|c| c.apps.into_iter().find(|l| l.name == spec.krate))
         {
             d.description = cut(&l.description, MAX_DESCRIPTION);
             d.downloads = d.downloads.max(l.downloads);
         }
         d.compiled = self.wamrc.is_some();
-        match install::installed(&self.tree, &spec.app) {
+        match install::installed(&self.tree, spec.app()) {
             Ok(Some(i)) => {
-                d.installed = Some(i.krate.rsplit_once('@').map(|(_, v)| v.to_string()).unwrap_or_default());
-                let had: Vec<&String> = i.access.iter().chain(&i.network).collect();
-                d.more = d.access.iter().chain(&d.network).filter(|w| !had.contains(w)).cloned().collect();
+                let (access, hosts) = install::new_asks((d.access, &d.network), &i);
+                d.more = install::listed(access, &hosts);
+                d.installed = Some(i.release.version);
             }
             Ok(None) => {}
-            Err(e) if d.problem.is_empty() => d.problem = e,
-            Err(_) => {}
+            // Another app has its place.
+            Err(why) => {
+                if let Verdict::Signed { .. } = d.verdict {
+                    d.verdict = Verdict::Refused { why, asks: Vec::new() };
+                }
+            }
         }
         Ok(d)
     }
@@ -236,11 +238,8 @@ impl Service {
     /// version installed: all a Chumby may have looked up or installed.
     fn listed(&self, spec: &Spec) -> Result<(), String> {
         let cache = discover::load(&self.state).ok().flatten().unwrap_or_default();
-        let listed = cache.apps.iter().any(|l| l.name == spec.name && l.version == spec.version);
-        let installed = install::installed(&self.tree, &spec.app)
-            .ok()
-            .flatten()
-            .is_some_and(|i| i.krate == format!("{}@{}", spec.name, spec.version));
+        let listed = cache.apps.iter().any(|l| l.spec() == *spec);
+        let installed = install::installed(&self.tree, spec.app()).ok().flatten().is_some_and(|i| i.release == spec.0);
         if listed || installed { Ok(()) } else { Err("That isn't an app in the catalog.".into()) }
     }
 
@@ -248,18 +247,18 @@ impl Service {
         known(&self.state, spec)
     }
 
-    fn install(&mut self, krate: &str, version: &str, access: &[String], network: &[String]) -> Vec<Answer> {
+    fn install(&mut self, release: Release, access: Access, network: &[String]) -> Vec<Answer> {
         self.withdraw();
         let r = (|| {
-            let spec = Spec::parse(&format!("crate:{krate}@{version}"))?;
+            let spec = Spec(release);
             self.listed(&spec)?;
             let plan = prepare(&self.http, &spec, &self.tree, self.wamrc.clone())?;
             let set = |v: &[String]| v.iter().cloned().collect::<BTreeSet<_>>();
-            if set(access) != set(&plan.meta.access) || set(network) != set(&plan.meta.network) {
+            if access != plan.meta.access || set(network) != set(&plan.meta.network) {
                 return Err(format!(
                     "{} asks for {} now, not what was approved: look at it again.",
                     plan.meta.title,
-                    words(&[plan.meta.access.clone(), plan.meta.network.clone()].concat())
+                    words(&plan.asks())
                 ));
             }
             // An update asking for nothing new needs only this Chumby's
@@ -275,15 +274,12 @@ impl Service {
         r.unwrap_or_else(|e| vec![Answer::Failed(e)])
     }
 
-    fn remove(&mut self, app: &str) -> Vec<Answer> {
+    fn remove(&mut self, app: Name) -> Vec<Answer> {
         self.withdraw();
         let r = (|| {
-            if !valid_name(app) {
-                return Err(format!("{app}: not an app's name"));
-            }
-            let i = install::installed(&self.tree, app)?.ok_or_else(|| format!("{app} isn't installed"))?;
-            let what = format!("remove apps/{app} ({}) for {}", i.krate, self.chumby);
-            self.request(&what, &format!("{what}\n"), Work::Remove { app: app.into() })
+            let i = install::installed(&self.tree, &app)?.ok_or_else(|| format!("{app} isn't installed"))?;
+            let what = format!("remove apps/{app} ({}) for {}", i.release, self.chumby);
+            self.request(&what, &format!("{what}\n"), Work::Remove { app })
         })();
         r.unwrap_or_else(|e| vec![Answer::Failed(e)])
     }
@@ -316,17 +312,15 @@ impl Service {
                     let what = match &plan.previous {
                         Some(p) if !plan.asks_more() => format!(
                             "updated from {} to {} (it asks for nothing new), asked by {}",
-                            p.krate.rsplit_once('@').map_or("?", |(_, v)| v),
-                            plan.spec.version,
-                            self.chumby
+                            p.release.version, plan.spec.version, self.chumby
                         ),
                         Some(_) => format!("updated to {}, asked by {}, approved by the owner", plan.spec, self.chumby),
                         None => format!("installed {}, asked by {}, approved by the owner", plan.spec, self.chumby),
                     };
-                    update::log(&self.state, &format!("apps/{}: {what}", plan.spec.app));
+                    update::log(&self.state, &format!("apps/{}: {what}", plan.spec.app()));
                     self.changed = true;
                     out.push(Answer::Installed {
-                        app: plan.spec.app.clone(),
+                        app: plan.spec.app().clone(),
                         title: plan.meta.title.clone(),
                         home: home_order(&self.tree),
                         restarts: false,
@@ -334,7 +328,7 @@ impl Service {
                 }
                 Err(e) => out.push(Answer::Failed(e)),
             },
-            Work::Remove { app } => match install::uninstall(&self.tree, &app) {
+            Work::Remove { app } => match install::uninstall(&self.tree, app.as_str()) {
                 Ok(()) => {
                     update::log(
                         &self.state,
@@ -394,27 +388,19 @@ fn serve(svc: &mut Service, s: &mut Session) -> io::Result<()> {
 /// The listing the Chumby is sent for `l`, with what is known of it.
 fn listing(l: &Listing, known: Option<&wire::Details>) -> wire::Listing {
     wire::Listing {
-        krate: l.name.clone(),
-        version: l.version.clone(),
-        app: l.app.clone(),
+        release: l.spec().0,
         title: known.map(|d| d.title.clone()).unwrap_or_default(),
         publisher: known.map(|d| cut(&d.publisher, 64)).unwrap_or_default(),
         description: cut(&l.description, MAX_DESCRIPTION),
         downloads: l.downloads,
         recent_downloads: l.recent_downloads,
         stars: l.stars,
-        verified: known.filter(|d| d.problem.is_empty() || unsigned(d)).map(|d| d.verified),
-        refused: known.is_some_and(|d| !d.problem.is_empty() || !d.refused.is_empty()),
+        standing: known.map_or(Standing::NotLookedUp, |d| d.verdict.standing()),
     }
 }
 
-/// Whether `d` was refused for want of a signature.
-fn unsigned(d: &wire::Details) -> bool {
-    !d.verified && !d.build.is_empty()
-}
-
 fn details_file(state: &Path, spec: &Spec) -> PathBuf {
-    state.join(DETAILS).join(format!("{}@{}.json", spec.name, spec.version))
+    state.join(DETAILS).join(format!("{}.json", spec.0))
 }
 
 /// The details of `spec`, if they were kept.
@@ -429,44 +415,42 @@ fn known(state: &Path, spec: &Spec) -> Option<wire::Details> {
 /// and none of its modules is fetched.
 pub fn look_up_one(http: &Http, state: &Path, spec: &Spec) -> Result<wire::Details, String> {
     let toml = install::crate_toml(http, spec)?;
+    let refused = |why: String| Verdict::Refused { why: format!("{spec}: {why}"), asks: Vec::new() };
     let (d, keep) = match install::Meta::parse(&toml, spec) {
         Ok(meta) => {
-            let mut d = from_meta(http, spec, &meta);
-            if let Err(e) = install::can_run(&meta) {
-                d.problem = format!("{spec}: {e}");
-            }
-            let mut keep = true;
-            match install::attestation(http, &meta) {
-                Ok(v) => (d.verified, d.build) = (true, format!("built by {} in {}", v.workflow, meta.repository)),
+            let (mut size, mut keep) = (0, true);
+            let verdict = match install::attestation(http, &meta) {
                 Err(e) => {
                     keep = matches!(e, install::Unsigned::Refused(_));
-                    d.build = e.to_string();
-                    if d.problem.is_empty() {
-                        d.problem = d.build.clone();
+                    Verdict::Unsigned { why: e.to_string() }
+                }
+                Ok(v) => {
+                    let mut verdict = match install::can_run(&meta) {
+                        Ok(()) => Verdict::Signed { workflow: v.workflow },
+                        Err(e) => refused(e),
+                    };
+                    // Its size, if its module is on crates.io or GitHub: a module
+                    // hosted anywhere else is fetched at install, not to show it.
+                    if http.is_catalog_source(&meta.app.url) {
+                        match http.get_ok(&meta.app.url, WASM_LIMIT) {
+                            Ok(b) if sha256(&b) == meta.app.sha256 && is_bytecode(&b) => size = b.len() as u64,
+                            Ok(_) => {
+                                verdict = refused("its app .wasm isn't the one its Cargo.toml pins: refused".into())
+                            }
+                            Err(e) => return Err(format!("{spec}: its app .wasm: {e}")),
+                        }
                     }
+                    verdict
                 }
-            }
-            // Its size, if its module is on crates.io or GitHub: a module
-            // hosted anywhere else is fetched at install, not to show it.
-            if d.verified && http.is_catalog_source(&meta.app.url) {
-                match http.get_ok(&meta.app.url, WASM_LIMIT) {
-                    Ok(b) if sha256(&b) == meta.app.sha256 && is_bytecode(&b) => d.size = b.len() as u64,
-                    Ok(_) => d.problem = format!("{spec}: its app .wasm isn't the one its Cargo.toml pins: refused"),
-                    Err(e) => return Err(format!("{spec}: its app .wasm: {e}")),
-                }
-            }
-            (d, keep)
+            };
+            (wire::Details { size, ..from_meta(http, spec, &meta, verdict) }, keep)
         }
-        Err(e) => {
-            let mut d = from_toml(&toml, spec);
-            d.problem = format!("{spec}: {e}");
-            (d, true)
-        }
+        Err(e) => (from_toml(&toml, spec, format!("{spec}: {e}")), true),
     };
     if keep {
         let dir = state.join(DETAILS);
         let file = details_file(state, spec);
-        let tmp = dir.join(format!(".{}.{}", spec.app, super::unique()));
+        let tmp = dir.join(format!(".{}.{}", spec.app(), super::unique()));
         let json = serde_json::to_vec(&d).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&tmp, json))
@@ -482,8 +466,8 @@ pub fn look_up_one(http: &Http, state: &Path, spec: &Spec) -> Result<wire::Detai
 pub fn look_up(http: &Http, state: &Path) {
     let Some(c) = discover::load(state).ok().flatten() else { return };
     for l in c.apps.iter().take(LOOK_UP) {
-        let Ok(spec) = Spec::parse(&l.spec()) else { continue };
-        if known(state, &spec).is_some_and(|d| !unsigned(&d)) {
+        let spec = l.spec();
+        if known(state, &spec).is_some_and(|d| d.verdict.standing() != Standing::Unsigned) {
             continue;
         }
         if let Err(e) = look_up_one(http, state, &spec) {
@@ -494,26 +478,23 @@ pub fn look_up(http: &Http, state: &Path) {
 }
 
 /// What crates.io says of `spec`, with its checked metadata `m`.
-fn from_meta(http: &Http, spec: &Spec, m: &install::Meta) -> wire::Details {
+fn from_meta(http: &Http, spec: &Spec, m: &install::Meta, verdict: Verdict) -> wire::Details {
     wire::Details {
-        krate: spec.name.clone(),
-        version: spec.version.clone(),
-        app: spec.app.clone(),
         title: m.title.clone(),
         publisher: install::owners(http, spec).map(|o| o.join(", ")).unwrap_or_default(),
         repository: m.repository.clone(),
         downloads: install::downloads(http, spec).map(|(all, _)| all).unwrap_or(0),
-        access: m.access.clone(),
+        access: m.access,
         network: m.network.clone(),
         companion: m.companion.is_some(),
-        ..Default::default()
+        ..wire::Details::new(spec.0.clone(), verdict)
     }
 }
 
 /// What a crate's Cargo.toml says, read as plainly as it can be, for a
-/// crate that can't be installed: its title, and its access words, each
-/// refused or not.
-fn from_toml(toml: &str, spec: &Spec) -> wire::Details {
+/// crate that can't be installed, and `why`: its title, and its access
+/// words, each refused or not.
+fn from_toml(toml: &str, spec: &Spec, why: String) -> wire::Details {
     let t: toml::Table = toml::from_str(toml).unwrap_or_default();
     let pkg = t.get("package").and_then(|p| p.as_table());
     let m = pkg.and_then(|p| p.get("metadata")).and_then(|m| m.get("neochumby"));
@@ -522,18 +503,20 @@ fn from_toml(toml: &str, spec: &Spec) -> wire::Details {
         let v = m.and_then(|m| m.get(k)).and_then(|v| v.as_array());
         v.into_iter().flatten().filter_map(|w| w.as_str()).map(|w| cut(w, 32)).collect()
     };
-    let (access, refused) = list("access").into_iter().partition(|w| ALLOWED.contains(&w.as_str()));
+    let (mut access, mut asks) = (Access::NONE, Vec::new());
+    for w in list("access") {
+        match w.parse::<Word>() {
+            Ok(w) if !w.never_for_catalog() => access = access.with(w),
+            _ => asks.push(w),
+        }
+    }
     wire::Details {
-        krate: spec.name.clone(),
-        version: spec.version.clone(),
-        app: spec.app.clone(),
         title: cut(&text(m.and_then(|m| m.get("title"))), 32),
         repository: text(pkg.and_then(|p| p.get("repository"))),
         access,
-        refused,
         network: list("network"),
         companion: m.and_then(|m| m.get("wasm")).and_then(|w| w.get("companion")).is_some(),
-        ..Default::default()
+        ..wire::Details::new(spec.0.clone(), Verdict::Refused { why, asks })
     }
 }
 
@@ -542,50 +525,27 @@ fn words(w: &[String]) -> String {
     if w.is_empty() { "nothing".into() } else { w.join(", ") }
 }
 
-/// A manifest's `key=value` lines.
-fn manifest(dir: &Path) -> Vec<(String, String)> {
-    let m = std::fs::read_to_string(dir.join("manifest")).unwrap_or_default();
-    m.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect()
-}
-
-fn get<'a>(m: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    m.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-}
-
-/// The tree's app directories, in order.
-fn app_dirs(tree: &Path) -> Vec<(String, PathBuf)> {
-    let mut d: Vec<(String, PathBuf)> = std::fs::read_dir(tree.join("apps"))
+/// The tree's apps with a manifest that can be read, by directory.
+fn apps(tree: &Path) -> Vec<(Name, Manifest)> {
+    let mut d: Vec<(Name, Manifest)> = std::fs::read_dir(tree.join("apps"))
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .filter(|(n, _)| valid_name(n))
+        .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, Manifest::read(&e.path()).ok()?)))
         .collect();
-    d.sort();
+    d.sort_by(|a, b| a.0.cmp(&b.0));
     d
 }
 
 /// The catalog apps in the tree.
 fn installed_apps(tree: &Path) -> Vec<wire::Installed> {
-    app_dirs(tree)
+    apps(tree)
         .into_iter()
-        .filter_map(|(app, dir)| {
-            let m = manifest(&dir);
-            if get(&m, "source") != Some("catalog") {
-                return None;
-            }
-            let (krate, version) = get(&m, "crate").and_then(|c| c.rsplit_once('@')).unwrap_or_default();
+        .filter_map(|(app, m)| {
             Some(wire::Installed {
-                title: get(&m, "title").unwrap_or(&app).into(),
-                krate: krate.into(),
-                version: version.into(),
-                access: get(&m, "access")
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|w| !w.is_empty())
-                    .map(Into::into)
-                    .collect(),
-                app,
+                release: m.catalog?,
+                title: m.title.unwrap_or_else(|| app.to_string()),
+                access: m.access,
             })
         })
         .take(MAX_INSTALLED)
@@ -594,14 +554,11 @@ fn installed_apps(tree: &Path) -> Vec<wire::Installed> {
 
 /// The apps home lists, in its order: those with a title and something to
 /// run, by directory.
-fn home_order(tree: &Path) -> Vec<String> {
-    app_dirs(tree)
+fn home_order(tree: &Path) -> Vec<Name> {
+    apps(tree)
         .into_iter()
-        .filter(|(_, dir)| {
-            let m = manifest(dir);
-            get(&m, "title").is_some() && (get(&m, "exec").is_some() || get(&m, "wasm").is_some())
-        })
-        .map(|(n, _)| n)
+        .filter(|(app, m)| m.title.is_some() && (m.exec.is_some() || m.wasm.is_some()) && m.check(app.as_str()).is_ok())
+        .map(|(app, _)| app)
         .take(256)
         .collect()
 }
@@ -686,6 +643,10 @@ mod tests {
     use super::super::tests::{Fake, Publish, temp};
     use super::*;
 
+    fn weather(version: &str) -> Release {
+        format!("neochumby-weather@{version}").parse().unwrap()
+    }
+
     /// The one answer `v` holds.
     fn one(mut v: Vec<Answer>) -> Answer {
         assert_eq!(v.len(), 1, "{v:?}");
@@ -728,36 +689,33 @@ mod tests {
         assert_eq!((p.total, p.apps.len(), p.installed.len()), (1, 1, 0));
         let l = &p.apps[0];
         assert_eq!(
-            (l.krate.as_str(), l.version.as_str(), l.title.as_str(), l.verified),
-            ("neochumby-weather", "1.2.0", "", None)
+            (l.release.to_string().as_str(), l.title.as_str(), l.standing),
+            ("neochumby-weather@1.2.0", "", Standing::NotLookedUp)
         );
 
-        let ask = Ask::Details { krate: "neochumby-weather".into(), version: "1.2.0".into() };
+        let ask = Ask::Details(weather("1.2.0"));
         let Answer::Details(det) = one(svc.ask(ask)) else { panic!() };
         assert_eq!(det.title, "WEATHER");
         assert_eq!(det.publisher, "someone");
-        assert_eq!(det.access, ["fb", "touch"]);
-        assert!(det.refused.is_empty() && det.problem.is_empty() && !det.compiled && det.verified);
+        assert_eq!(det.access.to_string(), "fb,touch");
+        let workflow = ".github/workflows/release.yml@refs/tags/v1.2.0".into();
+        assert_eq!(det.verdict, Verdict::Signed { workflow });
+        assert!(det.installable() && !det.compiled);
         assert_eq!(det.size, 13);
         assert_eq!(det.description, "Forecasts, by touch");
 
         // Now listed with what was found.
         let Answer::Page(p) = one(svc.ask(Ask::List { from: 0 })) else { panic!() };
         assert_eq!((p.apps[0].title.as_str(), p.apps[0].publisher.as_str()), ("WEATHER", "someone"));
-        assert_eq!(p.apps[0].verified, Some(true));
+        assert_eq!(p.apps[0].standing, Standing::Signed);
 
         // Access other than what it asks is refused before anything waits.
-        let install = |access: &[&str]| Ask::Install {
-            krate: "neochumby-weather".into(),
-            version: "1.2.0".into(),
-            access: access.iter().map(|w| w.to_string()).collect(),
-            network: Vec::new(),
-        };
-        let Answer::Failed(e) = one(svc.ask(install(&["fb"]))) else { panic!() };
+        let install = |access| ask_install("1.2.0", access);
+        let Answer::Failed(e) = one(svc.ask(install("fb"))) else { panic!() };
         assert!(e.contains("look at it again"), "{e}");
         assert!(requests(&svc.state).is_empty());
 
-        let Answer::Waiting { code, minutes: 10 } = one(svc.ask(install(&["touch", "fb"]))) else { panic!() };
+        let Answer::Waiting { code, minutes: 10 } = one(svc.ask(install("touch,fb"))) else { panic!() };
         assert!(svc.tick().is_empty(), "nothing happens until the owner says");
         assert!(!d.join("tree/apps/weather").exists());
         let r = decide(&svc.state, &code.to_lowercase(), true).unwrap();
@@ -768,9 +726,9 @@ mod tests {
         assert_eq!(svc.tick(), [Answer::Progress("Approved on the server.".into())]);
         assert!(!d.join("tree/apps/weather").exists());
         let installed = Answer::Installed {
-            app: "weather".into(),
+            app: "weather".parse().unwrap(),
             title: "WEATHER".into(),
-            home: vec!["weather".into()],
+            home: vec!["weather".parse().unwrap()],
             restarts: false,
         };
         assert_eq!(svc.tick(), [installed]);
@@ -778,17 +736,21 @@ mod tests {
         assert!(requests(&svc.state).is_empty());
 
         let Answer::Page(p) = one(svc.ask(Ask::List { from: 0 })) else { panic!() };
-        assert_eq!(p.installed[0].krate, "neochumby-weather");
-        assert_eq!(p.installed[0].access, ["fb", "touch"]);
+        assert_eq!(p.installed[0].release, weather("1.2.0"));
+        assert_eq!(p.installed[0].access.to_string(), "fb,touch");
 
         // The owner refuses a removal; then approves one.
-        let Answer::Waiting { code, .. } = one(svc.ask(Ask::Remove { app: "weather".into() })) else { panic!() };
+        let Answer::Waiting { code, .. } = one(svc.ask(Ask::Remove { app: "weather".parse().unwrap() })) else {
+            panic!()
+        };
         decide(&svc.state, &code, false).unwrap();
         assert!(matches!(&svc.tick()[..], [Answer::Failed(_)]));
-        let Answer::Waiting { code, .. } = one(svc.ask(Ask::Remove { app: "weather".into() })) else { panic!() };
+        let Answer::Waiting { code, .. } = one(svc.ask(Ask::Remove { app: "weather".parse().unwrap() })) else {
+            panic!()
+        };
         decide(&svc.state, &code, true).unwrap();
         svc.tick();
-        assert_eq!(svc.tick(), [Answer::Removed { app: "weather".into() }]);
+        assert_eq!(svc.tick(), [Answer::Removed { app: "weather".parse().unwrap() }]);
         assert!(!d.join("tree/apps/weather").exists());
     }
 
@@ -802,13 +764,11 @@ mod tests {
         fake.publish(Publish { meta, ..Publish::default() });
         refresh(&fake, &d.join("state"));
         let mut svc = service(&fake, &d);
-        let ask = Ask::Details { krate: "neochumby-weather".into(), version: "1.2.0".into() };
+        let ask = Ask::Details(weather("1.2.0"));
         let Answer::Details(det) = one(svc.ask(ask)) else { panic!() };
-        assert_eq!(
-            (det.title.as_str(), det.access.as_slice(), det.refused.as_slice()),
-            ("SNOOP", &["touch".to_string()][..], &["root".to_string()][..])
-        );
-        assert!(det.problem.contains("never granted"), "{}", det.problem);
+        assert_eq!((det.title.as_str(), det.access.to_string().as_str()), ("SNOOP", "touch"));
+        let Verdict::Refused { why, asks } = &det.verdict else { panic!("{:?}", det.verdict) };
+        assert!(why.contains("never granted") && *asks == ["root"], "{why}: {asks:?}");
         // Kept: it won't change.
         assert!(details_file(&d.join("state"), &Spec::parse("crate:neochumby-weather@1.2.0").unwrap()).exists());
     }
@@ -822,12 +782,7 @@ mod tests {
         fake.publish(Publish::default());
         refresh(&fake, &d.join("state"));
         let mut svc = service(&fake, &d);
-        let ask = Ask::Install {
-            krate: "neochumby-weather".into(),
-            version: "1.2.0".into(),
-            access: vec!["fb".into(), "touch".into()],
-            network: Vec::new(),
-        };
+        let ask = ask_install("1.2.0", "fb,touch");
         assert!(matches!(&svc.ask(ask.clone())[..], [Answer::Waiting { .. }]));
         assert_eq!(requests(&svc.state).len(), 1);
         svc.ask(Ask::Cancel);
@@ -836,19 +791,14 @@ mod tests {
         svc.waiting.as_mut().unwrap().since -= REQUEST_TTL + Duration::from_secs(1);
         assert!(matches!(&svc.tick()[..], [Answer::Failed(e)] if e.contains("in time")));
         assert!(requests(&svc.state).is_empty());
-        assert!(matches!(&svc.ask(Ask::Remove { app: "weather".into() })[..], [Answer::Failed(_)]));
+        assert!(matches!(&svc.ask(Ask::Remove { app: "weather".parse().unwrap() })[..], [Answer::Failed(_)]));
         let state = svc.state.clone();
         drop(svc);
         assert!(requests(&state).is_empty());
     }
 
-    fn ask_install(version: &str, access: &[&str]) -> Ask {
-        Ask::Install {
-            krate: "neochumby-weather".into(),
-            version: version.into(),
-            access: access.iter().map(|w| w.to_string()).collect(),
-            network: Vec::new(),
-        }
+    fn ask_install(version: &str, access: &str) -> Ask {
+        Ask::Install { release: weather(version), access: access.parse().unwrap(), network: Vec::new() }
     }
 
     /// The owner approves or refuses a Chumby's request through the admin
@@ -864,7 +814,7 @@ mod tests {
         let st = crate::state::State::open(svc.state.clone()).unwrap();
         let token = st.owner_token().unwrap();
 
-        let Answer::Waiting { code, .. } = one(svc.ask(ask_install("1.2.0", &["fb", "touch"]))) else { panic!() };
+        let Answer::Waiting { code, .. } = one(svc.ask(ask_install("1.2.0", "fb,touch"))) else { panic!() };
         let listed = request(&st, "requests");
         assert!(listed.starts_with(&format!("request {code} den install crate:neochumby-weather@1.2.0")), "{listed}");
         assert_eq!(request(&st, &format!("approve {code}")), "error approve: wrong number of words\n");
@@ -877,7 +827,9 @@ mod tests {
         assert!(matches!(&svc.tick()[..], [Answer::Installed { .. }]));
 
         // Refused, with the token.
-        let Answer::Waiting { code, .. } = one(svc.ask(Ask::Remove { app: "weather".into() })) else { panic!() };
+        let Answer::Waiting { code, .. } = one(svc.ask(Ask::Remove { app: "weather".parse().unwrap() })) else {
+            panic!()
+        };
         assert_eq!(
             request(&st, &format!("refuse {code} {token}")),
             "summary remove apps/weather (neochumby-weather@1.2.0) for den\nok den\n"
@@ -900,7 +852,7 @@ mod tests {
         fake.publish(Publish::default());
         refresh(&fake, &d.join("state"));
         let mut svc = service(&fake, &d);
-        let Answer::Waiting { code, .. } = one(svc.ask(ask_install("1.2.0", &["fb", "touch"]))) else { panic!() };
+        let Answer::Waiting { code, .. } = one(svc.ask(ask_install("1.2.0", "fb,touch"))) else { panic!() };
         decide(&svc.state, &code, true).unwrap();
         svc.tick();
         svc.tick();
@@ -908,7 +860,7 @@ mod tests {
         fake.publish(Publish { version: "1.2.1", ..Publish::default() });
         fake.list(&svc.state, "1.2.1");
         assert_eq!(
-            svc.ask(ask_install("1.2.1", &["fb", "touch"])),
+            svc.ask(ask_install("1.2.1", "fb,touch")),
             [Answer::Progress("It asks for nothing new: updating it.".into())]
         );
         assert!(matches!(&svc.tick()[..], [Answer::Installed { .. }]));
@@ -921,14 +873,14 @@ mod tests {
         update::set_auto_updates(&svc.state, false).unwrap();
         fake.publish(Publish { version: "1.2.2", ..Publish::default() });
         fake.list(&svc.state, "1.2.2");
-        assert!(matches!(&svc.ask(ask_install("1.2.2", &["fb", "touch"]))[..], [Answer::Waiting { .. }]));
+        assert!(matches!(&svc.ask(ask_install("1.2.2", "fb,touch"))[..], [Answer::Waiting { .. }]));
         svc.ask(Ask::Cancel);
         update::set_auto_updates(&svc.state, true).unwrap();
         // Asking for more waits too.
         let meta = "title = \"WEATHER\"\naccess = [\"fb\", \"touch\", \"speaker\"]\n";
         fake.publish(Publish { version: "1.3.0", meta, ..Publish::default() });
         fake.list(&svc.state, "1.3.0");
-        let ask = ask_install("1.3.0", &["fb", "touch", "speaker"]);
+        let ask = ask_install("1.3.0", "fb,touch,speaker");
         assert!(matches!(&svc.ask(ask)[..], [Answer::Waiting { .. }]));
     }
 
@@ -942,14 +894,14 @@ mod tests {
         fake.publish(Publish { version: "1.1.0", ..Publish::default() });
         refresh(&fake, &d.join("state"));
         let svc = Service::new(fake.http(), d.join("state"), d.join("tree"), None, "limited");
-        let details = |svc: &Service, v: &str| svc.details("neochumby-weather", v);
+        let details = |svc: &Service, v: &str| svc.details(weather(v));
 
         // A version the cache doesn't list, even one on crates.io.
         assert!(details(&svc, "1.1.0").unwrap_err().contains("isn't an app in the catalog"));
-        assert!(svc.details("neochumby-other", "1.0.0").is_err());
+        assert!(svc.details("neochumby-other@1.0.0".parse().unwrap()).is_err());
         assert!(fake.requests("/static/neochumby-weather/neochumby-weather-1.1.0.crate").is_empty());
         let mut s2 = Service::new(fake.http(), d.join("state"), d.join("tree"), None, "limited");
-        assert!(matches!(&s2.ask(ask_install("1.1.0", &["fb", "touch"]))[..], [Answer::Failed(_)]));
+        assert!(matches!(&s2.ask(ask_install("1.1.0", "fb,touch"))[..], [Answer::Failed(_)]));
 
         // Kept once looked up: asked again, nothing is fetched.
         details(&svc, "1.2.0").unwrap();
@@ -980,9 +932,15 @@ mod tests {
         fake.attest(&bytes);
         refresh(&fake, &d.join("state"));
         let svc = service(&fake, &d);
-        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
+        let det = svc.details(weather("1.2.0")).unwrap();
         assert_eq!((det.title.as_str(), det.size), ("WEATHER", 0));
-        assert!(det.verified && det.problem.is_empty(), "{}", det.problem);
+        assert!(det.installable(), "{:?}", det.verdict);
+    }
+
+    /// Why `d` counts as unsigned.
+    fn unsigned(d: &wire::Details) -> &str {
+        let Verdict::Unsigned { why } = &d.verdict else { panic!("{:?}", d.verdict) };
+        why
     }
 
     /// An app that isn't signed is listed as such, and can't be asked for;
@@ -994,18 +952,19 @@ mod tests {
         let bytes = fake.publish(Publish { unsigned: true, ..Publish::default() });
         refresh(&fake, &d.join("state"));
         let mut svc = service(&fake, &d);
-        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
-        assert!(!det.verified && det.problem.contains("it isn't signed: no attestation"), "{}", det.problem);
+        let det = svc.details(weather("1.2.0")).unwrap();
+        let why = unsigned(&det);
+        assert!(why.contains("it isn't signed: no attestation"), "{why}");
         assert!(fake.requests("/dl/app-1.2.0.wasm").is_empty(), "its module isn't fetched");
         let Answer::Page(p) = one(svc.ask(Ask::List { from: 0 })) else { panic!() };
-        assert!(p.apps[0].verified == Some(false) && p.apps[0].refused);
-        let ask = ask_install("1.2.0", &["fb", "touch"]);
+        assert_eq!(p.apps[0].standing, Standing::Unsigned);
+        let ask = ask_install("1.2.0", "fb,touch");
         assert!(matches!(&svc.ask(ask.clone())[..], [Answer::Failed(e)] if e.contains("isn't signed")));
         assert!(requests(&svc.state).is_empty());
 
         fake.attest(&bytes);
-        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
-        assert!(det.verified && det.problem.is_empty(), "{}", det.problem);
+        let det = svc.details(weather("1.2.0")).unwrap();
+        assert!(det.installable(), "{:?}", det.verdict);
         assert!(matches!(&svc.ask(ask)[..], [Answer::Waiting { .. }]));
     }
 
@@ -1018,8 +977,9 @@ mod tests {
         fake.attestations_fail(&bytes);
         refresh(&fake, &d.join("state"));
         let svc = service(&fake, &d);
-        let det = svc.details("neochumby-weather", "1.2.0").unwrap();
-        assert!(!det.verified && det.problem.contains("couldn't be checked"), "{}", det.problem);
+        let det = svc.details(weather("1.2.0")).unwrap();
+        let why = unsigned(&det);
+        assert!(why.contains("couldn't be checked"), "{why}");
         assert!(!details_file(&d.join("state"), &Spec::parse("crate:neochumby-weather@1.2.0").unwrap()).exists());
     }
 }
