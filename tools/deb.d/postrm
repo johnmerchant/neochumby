@@ -1,0 +1,10 @@
+#!/bin/sh
+# Purging takes what enabled the service, and leaves /var/lib/neochumbyd: the
+# server's key and its pairings (postinst).
+set -e
+if [ "$1" = purge ]; then
+  rm -f /etc/systemd/system/multi-user.target.wants/neochumbyd.service
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+fi

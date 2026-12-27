@@ -953,6 +953,37 @@ The mainline kernel track's image isn't in a release: CI builds it only
 weekly (dist/README.md, "Mainline, weekly"), and the newest is on
 `dist-prebuilt`.
 
+A release also packages neochumbyd (`tools/deb`), from the payloads that main's
+run on its commit tested and attested, so every release's commit needs main's
+run within the last 90 days. A new kernel is a new dated release, like any other
+change to the tree.
+
+### The apt source
+
+Once it is set up, a release also starts `.github/workflows/apt.yml`, which
+remakes the apt source on GitHub Pages from the newest three releases'
+packages (`tools/apt-repo`), signed. Until then the release says it skipped it,
+and is otherwise the same. Setting it up, once:
+
+1. **Settings, Actions, General:** add `actions/upload-pages-artifact@*` and
+   `actions/deploy-pages@*` to the allowed actions.
+2. **Settings, Pages:** set the source to GitHub Actions. This makes the
+   `github-pages` environment, which should admit `main` only.
+3. Make a signing key, in a directory of its own, and keep an offline copy: a
+   new key means every user installing it by hand.
+
+       export GNUPGHOME=$(mktemp -d)
+       gpg --batch --passphrase '' --quick-gen-key 'neochumby apt source' ed25519 sign never
+       gpg --armor --export-secret-keys > neochumby-apt.key
+
+4. Store it as that environment's secret, not the repository's:
+   `gh secret set APT_SIGNING_KEY --env github-pages < neochumby-apt.key`
+5. Switch it on: `gh variable set APT_SOURCE --body on`
+6. If a release with packages is already out:
+   `gh workflow run apt.yml --ref main`
+
+The public key is published with the source, as `apt/key.gpg`.
+
 ## Publishing the SDK crates
 
 Six crates are published on crates.io, as an SDK for apps outside this
