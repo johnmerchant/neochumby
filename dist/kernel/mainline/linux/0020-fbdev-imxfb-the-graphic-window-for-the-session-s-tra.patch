@@ -60,7 +60,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  #include <linux/bitfield.h>
  
  #include <linux/regulator/consumer.h>
-@@ -120,6 +127,8 @@
+@@ -120,6 +127,8 @@ struct imx_fb_videomode {
  #define LCDICR_INT_CON	BIT(0)
  
  #define LCDC_LCDISR	0x40
@@ -69,7 +69,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  #define LCDISR_UDR_ERR	BIT(3)
  #define LCDISR_ERR_RES	BIT(2)
  #define LCDISR_EOF	BIT(1)
-@@ -128,7 +137,16 @@
+@@ -128,7 +137,16 @@ struct imx_fb_videomode {
  #define IMXFB_LSCR1_DEFAULT 0x00120300
  
  /* The graphic window, on the i.MX21 and i.MX27 */
@@ -86,7 +86,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  
  #define LCDC_LAUSCR	0x80
  #define LAUSCR_AUS_MODE	BIT(31)
-@@ -193,8 +211,33 @@
+@@ -193,8 +211,33 @@ struct imxfb_info {
  
  	struct regulator	*lcd_pwr;
  	int			lcd_pwr_enabled;
@@ -120,10 +120,11 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  static const struct platform_device_id imxfb_devtype[] = {
  	{
  		.name = "imx1-fb",
-@@ -510,6 +553,26 @@
+@@ -510,7 +553,27 @@ static int imxfb_set_par(struct fb_info *info)
  	return 0;
  }
  
+-static int imxfb_enable_controller(struct imxfb_info *fbi)
 +#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
 +static void imxfb_gw_program(struct imxfb_gw *gw)
 +{
@@ -144,10 +145,11 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
 +}
 +#endif
 +
- static int imxfb_enable_controller(struct imxfb_info *fbi)
++static int imxfb_start_controller(struct imxfb_info *fbi)
  {
  	int ret;
-@@ -519,6 +582,12 @@
+ 
+@@ -519,6 +582,12 @@ static int imxfb_enable_controller(struct imxfb_info *fbi)
  
  	pr_debug("Enabling LCD controller\n");
  
@@ -160,7 +162,61 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  	writel(fbi->map_dma, fbi->regs + LCDC_SSA);
  
  	/* panning offset 0 (0 pixel offset)        */
-@@ -679,8 +748,24 @@
+@@ -559,7 +628,7 @@ err_enable_ipg:
+ 	return ret;
+ }
+ 
+-static void imxfb_disable_controller(struct imxfb_info *fbi)
++static void imxfb_stop_controller(struct imxfb_info *fbi)
+ {
+ 	if (!fbi->enabled)
+ 		return;
+@@ -574,6 +643,44 @@ static void imxfb_disable_controller(struct imxfb_info *fbi)
+ 	writel(0, fbi->regs + LCDC_RMCR);
+ }
+ 
++/*
++ * The window's file stops and starts HCLK while the controller runs, so
++ * neither may change under it.
++ */
++static void imxfb_gw_lock(struct imxfb_info *fbi)
++{
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++	if (fbi->gw)
++		mutex_lock(&fbi->gw->lock);
++#endif
++}
++
++static void imxfb_gw_unlock(struct imxfb_info *fbi)
++{
++#ifdef CONFIG_FB_IMX_GRAPHIC_WINDOW
++	if (fbi->gw)
++		mutex_unlock(&fbi->gw->lock);
++#endif
++}
++
++static int imxfb_enable_controller(struct imxfb_info *fbi)
++{
++	int ret;
++
++	imxfb_gw_lock(fbi);
++	ret = imxfb_start_controller(fbi);
++	imxfb_gw_unlock(fbi);
++
++	return ret;
++}
++
++static void imxfb_disable_controller(struct imxfb_info *fbi)
++{
++	imxfb_gw_lock(fbi);
++	imxfb_stop_controller(fbi);
++	imxfb_gw_unlock(fbi);
++}
++
+ static int imxfb_blank(int blank, struct fb_info *info)
+ {
+ 	struct imxfb_info *fbi = info->par;
+@@ -679,8 +786,24 @@ static int imxfb_activate_var(struct fb_var_screeninfo *var, struct fb_info *inf
  	if (fbi->pwmr)
  		writel(fbi->pwmr, fbi->regs + LCDC_PWMR);
  	writel(fbi->lscr1, fbi->regs + LCDC_LSCR1);
@@ -187,7 +243,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  
  	/* dmacr = 0 is no valid value, as we need DMA control marks. */
  	if (fbi->dmacr)
-@@ -692,6 +777,333 @@
+@@ -692,6 +815,333 @@ static int imxfb_activate_var(struct fb_var_screeninfo *var, struct fb_info *inf
  	return 0;
  }
  
@@ -521,7 +577,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  static int imxfb_init_fbinfo(struct platform_device *pdev)
  {
  	struct fb_info *info = platform_get_drvdata(pdev);
-@@ -1044,6 +1456,14 @@
+@@ -1044,6 +1494,14 @@ static int imxfb_probe(struct platform_device *pdev)
  		goto failed_lcd;
  	}
  
@@ -536,7 +592,7 @@ Claude-Session: https://claude.ai/code/session_01B1fN5HecVTggWQg4Zt8Srt
  	imxfb_enable_controller(fbi);
  
  	return 0;
-@@ -1065,6 +1485,9 @@
+@@ -1065,6 +1523,9 @@ static void imxfb_remove(struct platform_device *pdev)
  
  	imxfb_disable_controller(fbi);
  
