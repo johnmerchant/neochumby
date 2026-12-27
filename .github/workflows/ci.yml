@@ -85,7 +85,7 @@ on:
         type: boolean
         default: false
       release:
-        description: Cut a dated release, vYYYY.MM.N, of this commit (main only) from its prebuilt images; nothing else runs
+        description: Cut a dated release, vYYYY.MM.N, of this commit (main only) from its prebuilt images, its signed tag pushed already; nothing else runs
         required: false
         default: ''
 
@@ -1227,7 +1227,7 @@ jobs:
       contents: write
       # To wait for main's run, take its payloads, and start apt.yml.
       actions: write
-      # To attest the packages.
+      # To attest what it makes.
       id-token: write
       attestations: write
     env:
@@ -1259,6 +1259,11 @@ jobs:
             fi
           fi
           git merge-base --is-ancestor "$commit" origin/main || fail "$commit isn't on main"
+          # Signed by whoever released it, so that a tag moved or made by
+          # someone else shows: GitHub checks it against their keys.
+          tag=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq 'select(.object.type == "tag") | .object.sha' || true)
+          [ -n "$tag" ] && [ "$(gh api "repos/$GH_REPO/git/tags/$tag" --jq .verification.verified)" = true ] ||
+            fail "$TAG isn't a signed tag (git tag -s): CONTRIBUTING.md, Releases"
           git checkout -q "$commit"
           [ -x dist/fetch ] || fail "$commit predates the prebuilt images (dist/fetch)"
           {
@@ -1354,9 +1359,6 @@ jobs:
               --source-ref refs/heads/main --deny-self-hosted-runners
             tools/deb "${TAG#v}" "$arch" "$p" "$RUNNER_TEMP/assets"
           done
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/assets/*.deb
 
       # The source of what those packages hold beyond the images, whose own
       # source is beside them: this commit with its submodules, but for
@@ -1369,6 +1371,19 @@ jobs:
           t=$(git log -1 --format=%ct "$COMMIT")
           tar --exclude=.git --exclude=emu/qemu/qemu-chumby --sort=name --mtime="@$t" --owner=0 --group=0 --numeric-owner \
             --transform "s,^\.,neochumby-$TAG-source," -cf - . | xz -T0 -6 > "$RUNNER_TEMP/assets/neochumby-$TAG-source.tar.xz"
+
+      # The images and their sources are main's, attested when they were built.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/assets/*.deb
+            ${{ runner.temp }}/assets/neochumby-${{ env.TAG }}-source.tar.xz
+      - name: Nothing unsigned
+        run: |
+          for f in "$RUNNER_TEMP"/assets/*; do
+            gh attestation verify "$f" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/ci.yml" --deny-self-hosted-runners
+          done
 
       - name: Publish the release
         env:
@@ -1405,7 +1420,7 @@ jobs:
             echo
             also=
             [ "$APT_SOURCE" != on ] || also=", also on [our apt source](https://github.com/$GH_REPO#pairing-a-stick-neochumbyd)"
-            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`. Check one with \`gh attestation verify FILE --repo $GH_REPO\`."
+            echo "\`neochumbyd_${TAG#v}_ARCH.deb\`$also: neochumbyd, the tree and this stable image, which paired Chumbys take at their next sync and boot at their next reboot. Its source is \`neochumby-$TAG-source.tar.xz\` and the image's \`-source.tar\`."
             echo
             echo '## Emulator'
             echo
@@ -1437,6 +1452,11 @@ jobs:
     name: Publish to crates.io
     if: startsWith(github.ref, 'refs/tags/neochumby')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To attest the crate.
+      id-token: write
+      attestations: write
     concurrency:
       group: crates-io
       cancel-in-progress: false
@@ -1460,6 +1480,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
           use-cache: false
       - name: Publish
+        id: publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -1492,6 +1513,14 @@ jobs:
               if not re.search(r"already (exists|uploaded)", p.stdout):
                   sys.exit(f"::error::{crate} {version} wasn't published")
               print(f"{crate} {version} is already on crates.io")
+          else:
+              # The very file cargo uploaded.
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"crate=target/package/{crate}-{version}.crate\n")
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: steps.publish.outputs.crate != ''
+        with:
+          subject-path: ${{ steps.publish.outputs.crate }}
 
   # The kernel tracks against kernel.org (https://www.kernel.org/releases.json):
   # daily, and by hand on main with `kernel_sync`, and never otherwise. When

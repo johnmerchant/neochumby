@@ -1005,12 +1005,21 @@ change are sent, so keep names stable and leave identical files alone.
 
 ## Releases
 
-`gh release create vYYYY.MM.N --generate-notes` on main (`N` counts the
-month's releases from 0: `v2026.10.0`) cuts a dated release; CI's
+A dated release is a signed tag on main, and a release made from it (`N`
+counts the month's releases from 0: `v2026.10.0`):
+
+    git tag -s vYYYY.MM.N -m vYYYY.MM.N origin/main
+    git push origin vYYYY.MM.N
+    gh release create vYYYY.MM.N --verify-tag --generate-notes
+
+CI refuses a tag that isn't signed by a key GitHub knows. Its
 `release` job then copies that commit's prebuilt, attested images and their
 sources onto it from `dist-prebuilt`, and links qemu-chumby's build (a
 manual CI run on main with `release` set does the same, creating the
 release). It builds nothing, so cut one once main's CI has finished.
+Every file on a release is attested, by the run on main that built it or by
+the release's own, and the job uploads nothing that `gh attestation verify`
+doesn't pass.
 The mainline kernel track's image isn't in a release: CI builds it only
 weekly (dist/README.md, "Mainline, weekly"), and the newest is on
 `dist-prebuilt`.
@@ -1065,12 +1074,14 @@ crates.io, but it isn't published any more.
   by path and version, in a pull request. Once that's merged, tag the
   commit on main and push the tag:
 
-      git tag neochumby-sync-v0.0.2 origin/main
+      git tag -s neochumby-sync-v0.0.2 -m neochumby-sync-v0.0.2 origin/main
       git push origin neochumby-sync-v0.0.2
 
   CI's "Publish to crates.io" job then publishes that one crate. It
   checks that the tag names a published crate, at the version its
-  Cargo.toml says, on a commit on main; nothing else runs for the tag. A
+  Cargo.toml says, on a commit on main; nothing else runs for the tag. It
+  attests the `.crate` it uploads: `gh attestation verify` checks one
+  downloaded from crates.io. A
   crate whose dependency changed needs that dependency released first.
   At 0.0.x every release is incompatible with the one before, so raise
   the requirement in its dependents too, and release them after it.

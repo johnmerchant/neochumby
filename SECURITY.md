@@ -139,6 +139,14 @@ neochumbyd delivered.
   or takes anything less, so nobody in between can talk them down to it. A
   key is known by its SHA-256, which is what `neochumbyd add` takes and the
   stick holds.
+- **What GitHub builds for a release is signed.** Every image, package and
+  source archive on a dated release carries a GitHub attestation (Sigstore's)
+  of the workflow and commit that made it, and the release job stops at one
+  that doesn't check. So do the prebuilt images, the SDK crates from
+  neochumby-sys 0.0.12 on, and qemu-chumby's builds from 27 December 2026.
+  `gh attestation verify FILE --repo johnmerchant/neochumby` checks one. The
+  release's tag is signed too. v2026.12.0 came before this: only its images
+  are attested.
 - **What isn't post-quantum is other people's:** neochumbyd's own HTTPS (the
   catalog's, and wasm companions') offers X25519MLKEM768 first and uses it where the
   server has it, but the servers' certificates, and the attestations of catalog
