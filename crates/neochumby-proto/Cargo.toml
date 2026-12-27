@@ -17,6 +17,10 @@ include = ["src/**", "README.md", "LICENSE"]
 [dependencies]
 postcard.workspace = true
 serde.workspace = true
+
+# The connection itself (TLS, keys), which an app built as WebAssembly never
+# makes: it has only the messages and frames.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # The post-quantum half of the key exchange (pq.rs), which ring hasn't:
