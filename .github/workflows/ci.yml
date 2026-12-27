@@ -344,7 +344,7 @@ jobs:
       - name: A tree, as tools/tree lays it out
         run: |
           tools/tree "$RUNNER_TEMP/tree" doom quake airplay fetch htop top \
-            cmatrix clock bonsai pipes aquarium genact ttfx classic logs clockwasm
+            cmatrix clock bonsai pipes aquarium genact ttfx transitions classic logs clockwasm
           find "$RUNNER_TEMP/tree" -type f | sort
           ls -l "$RUNNER_TEMP/tree/lib"
           interp() { readelf -lW "$1" | sed -n 's/.*program interpreter: \(.*\)]$/\1/p'; }
@@ -713,20 +713,20 @@ jobs:
 
       - name: End-to-end scenarios on the dist profile
         if: contains(fromJSON(needs.changes.outputs.kernels), 'stable')
-        timeout-minutes: 30
+        timeout-minutes: 40
         env:
           NEOCHUMBY_EMU_PROFILE: dist
-          E2E_SCENARIOS: boot smoke airplay
+          E2E_SCENARIOS: boot smoke transitions airplay
           NEOCHUMBY_AIRPLAY_STANDIN: ${{ runner.temp }}/tree.airplay-standin
         run: dev/e2e "$RUNNER_TEMP/tree" "$RUNNER_TEMP/tree.neochumbyd" "$RUNNER_TEMP/e2e"
 
       - name: End-to-end scenarios on the dist profile (mainline)
         if: always() && contains(fromJSON(needs.changes.outputs.kernels), 'mainline')
-        timeout-minutes: 30
+        timeout-minutes: 40
         env:
           NEOCHUMBY_EMU_PROFILE: dist
           NEOCHUMBY_DIST_KERNEL: mainline
-          E2E_SCENARIOS: boot
+          E2E_SCENARIOS: boot transitions
         run: dev/e2e "$RUNNER_TEMP/tree" "$RUNNER_TEMP/tree.neochumbyd" "$RUNNER_TEMP/e2e-mainline"
 
       # Its screenshots are neochumby's own screens, never the stock software's.

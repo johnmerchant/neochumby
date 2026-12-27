@@ -5,6 +5,7 @@
 #     over with it on (NEOCHUMBY_EMU_HANDOFF=1, a QEMU with handoff=on);
 #   - every effect plays between text-mode apps, and the live app shows after
 #     it: the window off, and the screen as fb0 holds it;
+#   - the program runs as a user of its own, off the network;
 #   - the window ends off when the transition program crashes, when the session
 #     is killed part way, when its holder just stops writing, and when the
 #     screen changes depth under it; and the kernel refuses a window it can't
@@ -158,6 +159,24 @@ wait_count 'neochumby: transition home -> clock: ' "$played" "crt didn't play"
 wait "$watch" || true
 emu tap 160 120
 wait_count 'neochumby: transition clock -> home: ' "$played" "crt didn't play back"
+emu wait screen $((10 * slow)) || true
+
+step "the program's jail: a user of its own, and no network"
+# Written in the guest as it runs, so nothing here has to be quick.
+emu exec sh -c '(until p=$(pidof neochumby-transitions); do usleep 20000; done; (echo uid=$(sed -n "s/^Uid:.\([0-9]*\).*/\1/p" /proc/$p/status); echo ours=$(readlink /proc/self/ns/net); echo its=$(readlink /proc/$p/ns/net); echo links=$(sed -n "s/^ *\([^ :]*\):.*/\1/p" /proc/$p/net/dev | tr "\n" ,)) > /tmp/transition-jail) >/dev/null 2>&1 &' > /dev/null
+emu tap 160 "$clock_y"
+played=$((played + 1))
+wait_count 'neochumby: transition home -> clock: ' "$played" "crt didn't play for the jail's look"
+played_out $((played * 2 - 1))
+ex cat /tmp/transition-jail > "$out/jail.txt"
+cat "$out/jail.txt"
+value() { sed -n "s/^$1=\([^[:space:]]*\).*/\1/p" "$out/jail.txt" | head -n 1; }
+[ -n "$(value uid)" ] && [ "$(value uid)" != 0 ] || fail "the program ran as root"
+[ -n "$(value its)" ] && [ "$(value its)" != "$(value ours)" ] || fail "the program is on the Chumby's network"
+[ "$(value links)" = lo, ] || fail "the program's network has more than a loopback: $(value links)"
+emu tap 160 120
+wait_count 'neochumby: transition clock -> home: ' "$played" "crt didn't play back"
+played_out $((played * 2))
 emu wait screen $((10 * slow)) || true
 
 step "the program crashes part way"
