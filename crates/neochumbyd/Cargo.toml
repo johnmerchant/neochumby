@@ -22,7 +22,9 @@ toml.workspace = true
 # with Mozilla's roots built in, so a static musl binary needs no system
 # certificates. No OpenSSL. A wasm companion's HTTPS GETs (wasm.rs,
 # egress.rs) use it too.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# rustls-no-provider: its `rustls` feature builds in aws-lc, which nothing here
+# uses; every agent is given neochumby_proto::pq::https_provider instead.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # Verifying the catalog's Sigstore bundles (catalog/sigstore.rs): the
 # certificate chain with webpki and the signatures with ring, as rustls
 # does; nothing new is built.
