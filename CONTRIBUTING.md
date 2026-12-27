@@ -300,6 +300,7 @@ passes where, so far:
 | Scenario | dist | Why not |
 | --- | --- | --- |
 | `boot` | passes (CI) | |
+| `touched` | passes (CI) | |
 | `smoke` | passes (CI) | |
 | `stock` | skipped | the sideload from the stock firmware: the stock profile only, local |
 | `link`, `pairing`, `powercut` | CI's link job | on every push to main and on pull requests touching what they cover (a round over the line takes minutes) |
@@ -310,6 +311,10 @@ sensors` has no accelerometer there yet.
 **boot** (`dev/emulate-boot TREE OUT`): the boot runs the stick's hook,
 the hook runs the session from the stick, and home opens and draws, until
 its screen settles.
+
+**touched** (`dev/emulate-touched TREE OUT`; the dist profile only): Linux 7
+starts as the stock firmware's handoff leaves things, with the screen touched
+from before it does, and the boot still opens home.
 
 **smoke** (`dev/emulate-smoke TREE OUT`, a tree with doom): home draws, a
 tap on DOOM opens Doom (without game data it says so and exits, and home

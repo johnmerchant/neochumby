@@ -735,7 +735,7 @@ jobs:
         timeout-minutes: 30
         env:
           NEOCHUMBY_EMU_PROFILE: dist
-          E2E_SCENARIOS: boot smoke airplay
+          E2E_SCENARIOS: boot touched smoke airplay
           NEOCHUMBY_AIRPLAY_STANDIN: ${{ runner.temp }}/tree.airplay-standin
         run: dev/e2e "$RUNNER_TEMP/tree" "$RUNNER_TEMP/tree.neochumbyd" "$RUNNER_TEMP/e2e"
 
@@ -745,7 +745,7 @@ jobs:
         env:
           NEOCHUMBY_EMU_PROFILE: dist
           NEOCHUMBY_DIST_KERNEL: mainline
-          E2E_SCENARIOS: boot
+          E2E_SCENARIOS: boot touched
         run: dev/e2e "$RUNNER_TEMP/tree" "$RUNNER_TEMP/tree.neochumbyd" "$RUNNER_TEMP/e2e-mainline"
 
       # Its screenshots are neochumby's own screens, never the stock software's.

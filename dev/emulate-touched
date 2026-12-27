@@ -1,0 +1,39 @@
+#!/bin/sh
+# A boot with the screen touched, on dev/emulate's emulated Chumby (the dist
+# profile only). Linux 7 starts as it does when the stock firmware hands over
+# to it (the machine's handoff=on), with a pen held on the touchscreen from
+# before it does (pen-down=on). Stock leaves the pen's GPIO interrupt enabled,
+# so it's pending on the line all the GPIO ports share, on a port Linux hasn't
+# reached when it hooks that line (dist/kernel/*/linux/0020-*). It checks
+# that the boot gets past that: the hook runs, and the session opens home.
+#
+#   dev/emulate-touched TREE OUT     (TREE from tools/tree)
+set -eu
+tree=${1:?usage: dev/emulate-touched TREE OUT}
+out=${2:?usage: dev/emulate-touched TREE OUT}
+dev=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$out"
+state=$(mktemp -d "${TMPDIR:-/tmp}/neochumby-touched.XXXXXX")
+trap 'emu stop >/dev/null 2>&1 || true; rm -rf "$state"' EXIT
+emu() { "$dev/emulate" --state "$state" "$@"; }
+backend=$(emu backend)
+if [ "$backend" != dist ]; then
+  echo "dev/emulate-touched: skipped: the dist profile only"
+  exit 77
+fi
+slow=$(emu scale)
+fail() {
+  echo "FAIL: $*"
+  echo "-- the console:"
+  emu log || true
+  exit 1
+}
+
+r=0
+emu start --touched "$tree" || r=$?
+[ "$r" -eq 0 ] || exit "$r"
+emu wait log 'emutest: stick mounted' $((100 * slow)) || fail "the boot didn't run the stick's hook"
+emu wait log 'neochumby: opening home' $((40 * slow)) || fail "the session didn't open home"
+emu log > "$out/console.txt"
+emu stop
+echo "dev/emulate-touched: all passed ($backend)"
