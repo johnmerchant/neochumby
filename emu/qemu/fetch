@@ -20,7 +20,8 @@
 # emu/qemu/build, as CI does.
 #
 # fetch --pin: for whoever moves the submodule. Downloads the tarballs of
-# every platform for the commit HEAD pins, computes their SHA-256 here and
+# every platform for the commit HEAD pins, checks with gh that qemu-chumby's
+# CI built and signed each from that commit, computes their SHA-256 here and
 # rewrites qemu-chumby.sha256 with them, for review in the pull request's
 # diff (with the submodule's own change). Run it after committing the
 # submodule's new commit, once qemu-chumby's CI has published it.
@@ -32,7 +33,7 @@
 # since what's downloaded is checked against qemu-chumby.sha256 alone.
 #
 # Needs git, curl, tar and xz (or a tar that reads .tar.xz, as on macOS),
-# and sha256sum or shasum.
+# and sha256sum or shasum; --pin needs gh too, signed in.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -76,6 +77,12 @@ if [ "${1:-}" = --pin ]; then
         if ! download "$base/$name" "$name"; then
             echo "fetch: no $name: not pinned" >&2
             continue
+        fi
+        if ! gh attestation verify "$name" --repo johnmerchant/qemu-chumby --source-digest "$commit" \
+            --cert-identity https://github.com/johnmerchant/qemu-chumby/.github/workflows/ci.yml@refs/heads/main \
+            --deny-self-hosted-runners > /dev/null; then
+            echo "fetch: $name isn't signed by qemu-chumby's CI for that commit: not pinned" >&2
+            exit 1
         fi
         got=$(sha256 "$name")
         # The release's own digest, as a check on the download only.

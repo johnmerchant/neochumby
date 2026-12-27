@@ -5,7 +5,7 @@
 //! the host.
 //!
 //! The screens: the catalog, a page at a time (title, publisher, a line of
-//! description, downloads, and verified or unverified); the catalog apps
+//! description, downloads, and signed or UNSIGNED); the catalog apps
 //! installed; an app's details (what it asks for, its version and size,
 //! and whether it would be slow); the owner's approval; the wait for the
 //! server's; progress; and where the new app is in home.
@@ -175,8 +175,7 @@ const LIT: Style = Style::fg(Color::Black).on(Color::White);
 const TITLE: Style = Style::fg(Color::White).bold();
 const TEXT: Style = Style::PLAIN;
 const DIM: Style = Style::fg(Color::Black).bold();
-const VERIFIED: Style = Style::fg(Color::Green).bold();
-const UNVERIFIED: Style = Style::fg(Color::Yellow).bold();
+const SIGNED: Style = Style::fg(Color::Green).bold();
 const WARN: Style = Style::fg(Color::Yellow).bold();
 const BAD: Style = Style::fg(Color::Red).bold();
 const CODE: Style = Style::fg(Color::Cyan).bold();
@@ -599,8 +598,8 @@ impl App {
         }
         let on = |s: Style| if lit { s.on(Color::Blue) } else { s };
         let (label, style) = match l.verified {
-            Some(true) => ("verified build", VERIFIED),
-            Some(false) => ("UNVERIFIED", UNVERIFIED),
+            Some(true) => ("signed", SIGNED),
+            Some(false) => ("UNSIGNED", BAD),
             None if l.refused => ("can't install", BAD),
             None => ("not looked up", DIM),
         };
@@ -675,9 +674,10 @@ impl App {
         let by = if d.publisher.is_empty() { String::new() } else { format!("by {}", d.publisher) };
         line(f, 1, &cut(&by, cols.saturating_sub(17)), TEXT);
         let (label, style) = match (installable(d), d.verified) {
-            (false, _) => ("can't install", BAD),
-            (true, true) => ("verified build", VERIFIED),
-            (true, false) => ("UNVERIFIED", UNVERIFIED),
+            (true, _) => ("signed", SIGNED),
+            (false, true) => ("can't install", BAD),
+            (false, false) if d.build.is_empty() => ("can't install", BAD),
+            (false, false) => ("UNSIGNED", BAD),
         };
         f.put_right(1, 1, label, style);
         line(f, 1, &format!("{} downloads   {}", count(d.downloads), size(d.size)), DIM);
@@ -713,7 +713,7 @@ impl App {
             }
         }
         match &d.installed {
-            Some(v) if *v == d.version => line(f, 1, "Installed.", VERIFIED),
+            Some(v) if *v == d.version => line(f, 1, "Installed.", SIGNED),
             Some(v) if d.more.is_empty() => line(f, 1, &format!("v{v} installed; this asks for nothing more."), TEXT),
             Some(v) => {
                 line(f, 1, &cut(&format!("v{v} installed; this asks for more: {}", d.more.join(", ")), cols - 2), WARN)
@@ -768,12 +768,6 @@ impl App {
             };
             line(f, 1, &more, if d.more.is_empty() { TEXT } else { WARN });
         }
-        if !d.verified {
-            let why = if d.build.is_empty() { "nothing says which CI built it" } else { &d.build };
-            for l in wrap(&format!("UNVERIFIED: {why}."), cols - 2, 3) {
-                line(f, 1, &l, UNVERIFIED);
-            }
-        }
         if !d.compiled {
             line(f, 1, "It will run interpreted, slowly.", WARN);
         }
@@ -789,9 +783,10 @@ impl App {
     }
 }
 
-/// Whether an app can be installed, as far as its details say.
+/// Whether an app can be installed, as far as its details say: never one
+/// that isn't signed.
 fn installable(d: &Details) -> bool {
-    d.problem.is_empty() && d.refused.is_empty() && d.access.iter().all(|w| !NEVER.contains(&w.as_str()))
+    d.verified && d.problem.is_empty() && d.refused.is_empty() && d.access.iter().all(|w| !NEVER.contains(&w.as_str()))
 }
 
 trait Named {

@@ -232,7 +232,7 @@ author who publishes a good app and later an update that asks for more.
   speculation to speak of; timing channels exist and we ignore them.
 - Bugs in the stock 2.6.16 kernel reachable through the calls a jail needs
   (`read`, `write`, `mmap`). Hence the 5+ rule above.
-- Who wrote an app. "Verified build" (below) says which repository's CI
+- Who wrote an app. Its signature (below) says which repository's CI
   built the `.wasm`, not that its author is honest.
 
 ## Compiling
@@ -317,15 +317,15 @@ pinned and **never updated by themselves**.
 2. **The modules.** It fetches each `.wasm`, checks its sha256 against the
    manifest, and keeps its own copy: a release asset that later changes or
    disappears doesn't change an installed app.
-3. **Provenance, as a label.** If GitHub has an artifact attestation
-   (Sigstore) for the asset, from the crate's `repository`, the catalog
-   shows **verified build**; otherwise **unverified**. Only a label.
+3. **Provenance, required.** GitHub must have an artifact attestation
+   (Sigstore) for each module, from the crate's `repository`; an app
+   without one is refused.
    neochumbyd verifies the Sigstore bundle itself (the certificate, the
    signature, the workflow and repository it names, and the file's
    digest), rather than taking GitHub's word that one exists.
 4. **The owner approves its access.** The `access` list and the
    companion's hosts are shown before install, with the publisher (the
-   crate's owners on crates.io), its downloads and whether it's verified.
+   crate's owners on crates.io), its downloads and the workflow that signed it.
    An update that asks for more asks again. `root`, `system` and `terminal`
    are refused outright, `network` on the Chumby by default.
 5. **Compile.** wamrc, sandboxed, with time and memory limits (above).
@@ -390,9 +390,9 @@ The schema lives in one place, `neochumby_proto::manifest`, which
 
 ## Open questions
 
-- ~~Should "verified build" become required?~~ Decided: it stays a
-  label, verified by neochumbyd, and GET APPS shows unverified apps
-  plainly.
+- ~~Should "verified build" become required?~~ Decided: yes. An app
+  without an attestation that neochumbyd verifies isn't installed or
+  updated, and GET APPS shows it as unsigned.
 - **WAMR's fix as a patch or a fork.** CONTRIBUTING asks third-party C
   changes to go in a fork, pinned as a submodule; the alignment fix is one
   three-line change waiting on upstream. A patch applied by the crate's

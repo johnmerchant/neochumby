@@ -4,7 +4,7 @@ description = "neochumby's raw system calls, behind safe functions: the only cra
 license = "MIT"
 # Its own semver, not the workspace's: published on crates.io (see
 # CONTRIBUTING.md).
-version = "0.0.1"
+version = "0.0.12"
 edition.workspace = true
 publish = true
 repository.workspace = true

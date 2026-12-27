@@ -279,8 +279,7 @@ pub fn admin_install(state: &Path, spec: &str, asks: &str) -> Result<Vec<String>
         Some(p) => format!("updated from {} to {}", p.krate.rsplit_once('@').map_or("?", |(_, v)| v), spec.version),
         None => format!("installed {spec}"),
     };
-    let label = if plan.verified() { "a verified build" } else { "unverified" };
-    log(state, &format!("apps/{}: {what} ({}, {label}), approved by the owner", spec.app, plan.meta.title));
+    log(state, &format!("apps/{}: {what} ({}), approved by the owner", spec.app, plan.meta.title));
     let mut out: Vec<String> = plan.summary().lines().map(|l| format!("summary {}", l.trim_start())).collect();
     out.push(spec.app.clone());
     Ok(out)

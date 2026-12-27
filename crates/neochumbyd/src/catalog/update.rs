@@ -135,12 +135,9 @@ pub fn auto_update(http: &Http, state: &Path, tree: &Path, wamrc: Option<&Wamrc>
             }
             Ok(plan) => match plan.write(tree, &state.join("scratch")) {
                 Ok(_) => {
-                    let label = if plan.verified() { "a verified build" } else { "unverified" };
                     log(
                         state,
-                        &format!(
-                            "apps/{app}: updated from {version} to {to} by itself ({label}; it asks for nothing new)"
-                        ),
+                        &format!("apps/{app}: updated from {version} to {to} by itself (it asks for nothing new)"),
                     );
                     out.push(Outcome::Updated { app, from: version.into(), to });
                 }

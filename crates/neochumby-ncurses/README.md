@@ -4,7 +4,7 @@
 release included. This crate is built for
 [neochumby](https://github.com/johnmerchant/neochumby), a new software
 stack for the original Chumby Classic, not as a general-purpose library.
-Its 0.0.1 is on crates.io, but it isn't published any more: the dist
+Its 0.0.2 is on crates.io, but it isn't published any more: the dist
 images ship ncurses themselves.
 
 ncurses, built from source (its own configure and make, in build.rs) as
