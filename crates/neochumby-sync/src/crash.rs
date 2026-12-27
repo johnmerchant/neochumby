@@ -502,10 +502,8 @@ fn true_to_marker(disk: &Model, set: Set) -> bool {
     let dir = format!("{SETS}/{}", set.name());
     let Ok(m) = check_set_on(disk, Path::new(&dir), &LIMITS) else { return false };
     m.iter().all(|e| {
-        disk.read(&format!("{dir}/{}", e.path)).is_some_and(|d| {
-            let h = ring::digest::digest(&ring::digest::SHA256, &d);
-            h.as_ref() == e.sha256 && d.len() as u64 == e.size
-        })
+        disk.read(&format!("{dir}/{}", e.path))
+            .is_some_and(|d| neochumby_proto::Sha256::of(&d) == e.sha256 && d.len() as u64 == e.size)
     })
 }
 

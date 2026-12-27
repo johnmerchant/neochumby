@@ -11,9 +11,9 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use neochumby::companion::{self, CLOSED, DATA, ERROR, Inbox, OPEN};
+use neochumby::companion::{self, Inbox, Relay};
 use neochumby::conf;
-use neochumby_proto::{Identity, Msg, Session};
+use neochumby_proto::{Identity, Msg, Name, Session};
 use neochumby_sys::fd;
 
 /// While a companion is open: how long each side is waited on before the
@@ -22,13 +22,13 @@ const POLL: Duration = Duration::from_millis(20);
 
 /// A socket for an app named `app`: the session's end, which this relays
 /// for in a thread of its own, and the end to give the app.
-pub fn relay(app: &str) -> io::Result<UnixStream> {
+pub fn relay(app: &Name) -> io::Result<UnixStream> {
     let (mine, theirs) = UnixStream::pair()?;
     fd::set_cloexec(mine.as_fd(), true)?;
     fd::set_cloexec(theirs.as_fd(), true)?;
-    let app = app.to_string();
+    let app = app.clone();
     std::thread::spawn(move || {
-        let mut relay = Relay { app: &app, sock: mine, inbox: Inbox::default(), open: None };
+        let mut relay = Relaying { app: &app, sock: mine, inbox: Inbox::default(), open: None };
         if let Err(e) = relay.run() {
             eprintln!("neochumby: {app}'s companion: {e}");
         }
@@ -36,14 +36,14 @@ pub fn relay(app: &str) -> io::Result<UnixStream> {
     Ok(theirs)
 }
 
-struct Relay<'a> {
-    app: &'a str,
+struct Relaying<'a> {
+    app: &'a Name,
     sock: UnixStream,
     inbox: Inbox,
     open: Option<Session>,
 }
 
-impl Relay<'_> {
+impl Relaying<'_> {
     /// Relays until the app's end closes.
     fn run(&mut self) -> io::Result<()> {
         loop {
@@ -56,25 +56,26 @@ impl Relay<'_> {
                 Err(e) => return Err(e),
             };
             match m {
-                Some((OPEN, _)) => {
+                Some(Relay::Open) => {
                     self.open = None;
                     match self.connect() {
                         Ok(s) => {
                             self.open = Some(s);
-                            self.send(OPEN, &[])?;
+                            self.send(&Relay::Open)?;
                         }
-                        Err(e) => self.send(ERROR, e.to_string().as_bytes())?,
+                        Err(e) => self.send(&Relay::Refused(e.to_string()))?,
                     }
                 }
-                Some((DATA, f)) => {
+                Some(Relay::Data(f)) => {
                     if let Some(s) = &mut self.open
                         && s.send(&Msg::Data(f)).is_err()
                     {
                         self.gone()?;
                     }
                 }
-                Some((CLOSED, _)) => self.open = None,
-                Some(_) => {}
+                Some(Relay::Closed) => self.open = None,
+                // The session's to say, not an app's.
+                Some(Relay::Refused(_)) => {}
                 None => self.pass_on()?,
             }
         }
@@ -83,14 +84,14 @@ impl Relay<'_> {
     fn connect(&self) -> io::Result<Session> {
         let p = conf::paired().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not paired"))?;
         let me = Identity::from_secret(&p.secret)?;
-        companion::connect(self.app, &p, &me)
+        companion::connect(self.app.clone(), &p, &me)
     }
 
     /// Passes on what the companion has sent, if anything comes soon.
     fn pass_on(&mut self) -> io::Result<()> {
         let Some(s) = &mut self.open else { return Ok(()) };
         match s.recv_timeout(POLL) {
-            Ok(Some(Msg::Data(f))) => self.send(DATA, &f),
+            Ok(Some(Msg::Data(f))) => self.send(&Relay::Data(f)),
             Ok(Some(Msg::Closed)) | Err(_) => self.gone(),
             // Nothing else is the app's: a newer neochumbyd's
             // `Msg::Unknown` is skipped.
@@ -101,14 +102,14 @@ impl Relay<'_> {
     /// The companion has gone: tells the app.
     fn gone(&mut self) -> io::Result<()> {
         self.open = None;
-        self.send(CLOSED, &[])
+        self.send(&Relay::Closed)
     }
 
     /// Writes to the app, waiting for room: an app that stops reading
     /// holds up only its own companion.
-    fn send(&mut self, tag: u8, body: &[u8]) -> io::Result<()> {
+    fn send(&mut self, m: &Relay) -> io::Result<()> {
         self.sock.set_nonblocking(false)?;
-        companion::write(&mut self.sock, tag, body)
+        companion::write(&mut self.sock, m)
     }
 }
 
@@ -118,10 +119,10 @@ mod tests {
 
     #[test]
     fn unpaired_an_open_is_refused() {
-        let mut sock = relay("airplay").unwrap();
-        companion::write(&mut sock, DATA, b"to no one").unwrap();
-        companion::write(&mut sock, OPEN, &[]).unwrap();
-        let (tag, why) = Inbox::default().next(&mut sock).unwrap().unwrap();
-        assert_eq!(tag, ERROR, "{}", String::from_utf8_lossy(&why));
+        let mut sock = relay(&"airplay".parse().unwrap()).unwrap();
+        companion::write(&mut sock, &Relay::Data(b"to no one".to_vec())).unwrap();
+        companion::write(&mut sock, &Relay::Open).unwrap();
+        let answer = Inbox::default().next(&mut sock).unwrap().unwrap();
+        assert_eq!(answer, Relay::Refused("not paired".into()));
     }
 }

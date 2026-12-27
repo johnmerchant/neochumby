@@ -26,13 +26,14 @@ use std::sync::OnceLock;
 
 use neochumby::apps::App;
 use neochumby::service;
+use neochumby_proto::Name;
 
 use crate::jail;
 
 /// The approvals, as (app, frontend): set once as the session starts.
 static APPROVED: OnceLock<Vec<Approval>> = OnceLock::new();
 /// The services' sockets, by app: bound once as the session starts.
-static LISTENERS: OnceLock<Vec<(String, UnixListener)>> = OnceLock::new();
+static LISTENERS: OnceLock<Vec<(Name, UnixListener)>> = OnceLock::new();
 
 /// `frontend`, if it may be `app`'s frontend here; else why not.
 pub fn eligible<'a>(apps: &'a [App], app: &str, frontend: &str) -> Result<&'a App, &'static str> {
@@ -50,21 +51,21 @@ pub fn eligible<'a>(apps: &'a [App], app: &str, frontend: &str) -> Result<&'a Ap
     }
 }
 
-/// The approvals among `apps`, from `setting` (a setting's value by key,
-/// where it came from): each app that a frontend names, whose setting
-/// names that frontend and which may be it.
-pub fn resolve(apps: &[App], setting: impl Fn(&str) -> Option<(&'static str, String)>) -> Vec<(String, String)> {
-    let mut wanted: Vec<&str> = apps.iter().filter_map(|a| a.frontend.as_deref()).collect();
+/// The approvals among `apps`, from `setting` (the frontend approved for
+/// an app, and where that came from): each app that a frontend names, whose
+/// setting names that frontend and which may be it.
+pub fn resolve(apps: &[App], setting: impl Fn(&Name) -> Option<(&'static str, Name)>) -> Vec<(Name, Name)> {
+    let mut wanted: Vec<&Name> = apps.iter().filter_map(|a| a.frontend.as_ref()).collect();
     wanted.sort_unstable();
     wanted.dedup();
     let mut out = Vec::new();
     for app in wanted {
         let key = neochumby_proto::settings::frontend(app);
-        let Some((from, name)) = setting(&key) else { continue };
+        let Some((from, name)) = setting(app) else { continue };
         match eligible(apps, app, &name) {
             Ok(f) => {
                 eprintln!("neochumby: {name} is {app}'s frontend ({key}, {from})");
-                out.push((app.to_string(), f.name.clone()));
+                out.push((app.clone(), f.name.clone()));
             }
             Err(why) => eprintln!("neochumby: {key}={name} ({from}) can't be: {why}"),
         }
@@ -75,14 +76,14 @@ pub fn resolve(apps: &[App], setting: impl Fn(&str) -> Option<(&'static str, Str
 /// One approval, with the frontend's uid while jails are on
 /// (jail::uid_of).
 struct Approval {
-    app: String,
-    frontend: String,
+    app: Name,
+    frontend: Name,
     frontend_uid: Option<u32>,
 }
 
 /// Keeps the approvals for the session's run. After jail::init, for the
 /// uids.
-pub fn init(apps: &[App], approved: Vec<(String, String)>) {
+pub fn init(apps: &[App], approved: Vec<(Name, Name)>) {
     let all = approved
         .into_iter()
         .map(|(app, frontend)| Approval { frontend_uid: jail::uid_of(apps, &frontend), app, frontend })
@@ -111,7 +112,7 @@ pub fn env(app: &str) -> Vec<(String, String)> {
         env.push((service::CLIENTS_ENV.into(), clients.join(",")));
     }
     if let Some(a) = approved().iter().find(|a| a.frontend == app) {
-        env.push((service::FRONTEND_ENV.into(), a.app.clone()));
+        env.push((service::FRONTEND_ENV.into(), a.app.to_string()));
     }
     env
 }
@@ -143,18 +144,20 @@ mod tests {
     use crate::start::tests::app;
 
     fn frontend(name: &str, of: &str) -> App {
-        App { frontend: Some(of.into()), ..app(name, false) }
+        App { frontend: Some(of.parse().unwrap()), ..app(name, false) }
     }
 
     #[test]
     fn only_what_the_owner_approved_and_the_manifest_names() {
         let mut apps = vec![app("airplay", false), frontend("nowplaying", "airplay"), frontend("radio", "somafm")];
         let settings = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| ("settings", v.to_string()))
+            let mut s = neochumby_proto::Settings::default();
+            pairs.iter().for_each(|(k, v)| s.set(k, v).unwrap());
+            move |app: &Name| s.frontend(app).map(|f| ("settings", f.clone()))
         };
         // Approved.
         let a = resolve(&apps, settings(&[("frontend_airplay", "nowplaying")]));
-        assert_eq!(a, [("airplay".to_string(), "nowplaying".to_string())]);
+        assert_eq!(a, [("airplay".parse().unwrap(), "nowplaying".parse().unwrap())]);
         // Not approved: nothing.
         assert!(resolve(&apps, settings(&[])).is_empty());
         // Named for an app it doesn't say it's for, or one that isn't here.

@@ -3,26 +3,24 @@
 //! granted, or one nothing provides, refuses the module, rather than leaving
 //! it unlinked to trap later.
 
+use neochumby_proto::manifest::{Manifest, Word};
 use neochumby_wamr::{Import, ImportKind};
 
-use crate::manifest::Manifest;
+/// What an import needs granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    Nothing,
+    Word(Word),
+}
 
-/// The access words a catalog app is never granted, whatever it asks:
-/// `root` (no jail at all), `system` (/proc, /sys and /etc), `terminal`
-/// (the Chumby's pseudo-terminals), `logs` (what the Chumby and its apps
-/// wrote, which may be anything) and, on the Chumby, `network`, which
-/// belongs to its companion on the server.
-pub const NEVER_FOR_CATALOG: &[&str] = &["root", "system", "terminal", "logs", "network"];
-
-/// What the host's import `module`.`name` needs granted: `Some("")` for
-/// nothing, `Some(word)` for an access word, None for no such import.
-pub fn needs(module: &str, name: &str) -> Option<&'static str> {
+/// What the host's import `module`.`name` needs; None for no such import.
+pub fn needs(module: &str, name: &str) -> Option<Need> {
     match (module, name) {
-        ("wasi_snapshot_preview1", n) if crate::host::WASI.iter().any(|f| f.name == n) => Some(""),
-        ("neochumby", "fb_size" | "fb_fill" | "fb_blit" | "fb_text") => Some("fb"),
-        ("neochumby", "touch_poll") => Some("touch"),
-        ("neochumby", "accel") => Some("accel"),
-        ("neochumby", n) if crate::host::ALWAYS.contains(&n) => Some(""),
+        ("wasi_snapshot_preview1", n) if crate::host::WASI.iter().any(|f| f.name == n) => Some(Need::Nothing),
+        ("neochumby", "fb_size" | "fb_fill" | "fb_blit" | "fb_text") => Some(Need::Word(Word::Fb)),
+        ("neochumby", "touch_poll") => Some(Need::Word(Word::Touch)),
+        ("neochumby", "accel") => Some(Need::Word(Word::Accel)),
+        ("neochumby", n) if crate::host::ALWAYS.contains(&n) => Some(Need::Nothing),
         _ => None,
     }
 }
@@ -37,7 +35,7 @@ pub fn check(imports: &[Import], manifest: &Manifest) -> Result<(), String> {
         }
         match needs(&i.module, &i.name) {
             None => return Err(format!("it imports {what}, which the host doesn't have")),
-            Some(w) if !w.is_empty() && !manifest.grants(w) => {
+            Some(Need::Word(w)) if !manifest.access.has(w) => {
                 return Err(format!("it imports {what}, which needs \"{w}\" in its access"));
             }
             Some(_) if !i.linked => return Err(format!("it imports {what} with the wrong type")),
@@ -48,9 +46,9 @@ pub fn check(imports: &[Import], manifest: &Manifest) -> Result<(), String> {
 }
 
 /// Whether a catalog app's `manifest` asks for anything a catalog app is
-/// never given.
+/// never given ([`Word::never_for_catalog`]).
 pub fn catalog_allowed(manifest: &Manifest) -> Result<(), String> {
-    match manifest.access.iter().find(|w| NEVER_FOR_CATALOG.contains(&w.as_str())) {
+    match manifest.access.words().find(|w| w.never_for_catalog()) {
         Some(w) => Err(format!("a catalog app is never granted \"{w}\"")),
         None => Ok(()),
     }
@@ -64,23 +62,23 @@ mod tests {
         Import { module: module.into(), name: name.into(), kind: ImportKind::Func, linked }
     }
 
-    fn granted(words: &[&str]) -> Manifest {
-        Manifest { access: words.iter().map(|w| w.to_string()).collect(), ..Manifest::default() }
+    fn granted(words: &[Word]) -> Manifest {
+        Manifest { access: words.iter().copied().collect(), ..Manifest::default() }
     }
 
     #[test]
     fn imports_need_their_words() {
         let blit = [import("neochumby", "fb_blit", true), import("wasi_snapshot_preview1", "fd_write", true)];
-        assert!(check(&blit, &granted(&["fb"])).is_ok());
-        let e = check(&blit, &granted(&["touch"])).unwrap_err();
+        assert!(check(&blit, &granted(&[Word::Fb])).is_ok());
+        let e = check(&blit, &granted(&[Word::Touch])).unwrap_err();
         assert!(e.contains("neochumby.fb_blit") && e.contains("\"fb\""), "{e}");
         assert!(check(&[import("neochumby", "now_ms", true)], &granted(&[])).is_ok());
-        assert!(check(&[import("neochumby", "touch_poll", true)], &granted(&["fb"])).is_err());
+        assert!(check(&[import("neochumby", "touch_poll", true)], &granted(&[Word::Fb])).is_err());
     }
 
     #[test]
     fn unknown_unlinked_and_non_functions_are_refused() {
-        let none = granted(&["fb", "touch", "speaker", "accel", "network", "system"]);
+        let none = granted(&[Word::Fb, Word::Touch, Word::Speaker, Word::Accel, Word::Network, Word::System]);
         for i in [
             import("wasi_snapshot_preview1", "path_open", false),
             import("wasi_snapshot_preview1", "sock_accept", false),
@@ -96,9 +94,9 @@ mod tests {
 
     #[test]
     fn catalog_apps_never_get_root_system_terminal_or_network() {
-        assert!(catalog_allowed(&granted(&["fb", "touch", "speaker", "accel"])).is_ok());
-        for w in NEVER_FOR_CATALOG {
-            assert!(catalog_allowed(&granted(&["fb", w])).unwrap_err().contains(w));
+        assert!(catalog_allowed(&granted(&[Word::Fb, Word::Touch, Word::Speaker, Word::Accel])).is_ok());
+        for w in Word::ALL.into_iter().filter(|w| w.never_for_catalog()) {
+            assert!(catalog_allowed(&granted(&[Word::Fb, w])).unwrap_err().contains(w.as_str()));
         }
     }
 }

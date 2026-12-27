@@ -9,7 +9,8 @@
 //! neochumby-<name>, no metadata, an unknown key, or a value of the wrong
 //! kind. Values are strings, except `start`, `button`, `interrupt` and
 //! `player`, which are true or false, and the lists `access`, what the app
-//! reaches beyond its jail ([`ACCESS`]), and `listen`, the TCP ports a
+//! reaches beyond its jail
+//! (neochumby_proto::manifest::Word), and `listen`, the TCP ports a
 //! `server` program may bind, each written as one comma-separated value.
 //! `neochumbyd` is `required` or `optional` (absent: the app never needs
 //! one), and an app with a `companion` must set it: only a neochumbyd runs
@@ -17,8 +18,8 @@
 //! manifest gives an app neochumbyd's admin protocol: nothing does.
 //!
 //! An app's exec runs in text mode, on a terminal, unless its `access`
-//! lists `fb`. In text mode, `font` names its terminal's font ([`FONTS`],
-//! or a PSF file in its directory), and `tap` what a tap types while the
+//! lists `fb`. In text mode, `font` names its terminal's font (one built
+//! in, or a PSF file in its directory), and `tap` what a tap types while the
 //! program hasn't asked for the mouse, written to the manifest with
 //! escapes ([`escape`]).
 //!
@@ -33,35 +34,11 @@
 
 use std::process::ExitCode;
 
+use neochumby_proto::Manifest;
+use neochumby_proto::manifest::{KEYS, escape};
 use toml::Value;
 
-/// The keys an app may set, as apps.rs reads them on the Chumby (and
-/// neochumbyd reads `companion`, `server` and `listen`).
-const KEYS: &[&str] = &[
-    "title",
-    "exec",
-    "wasm",
-    "color",
-    "service",
-    "companion",
-    "server",
-    "listen",
-    "neochumbyd",
-    "start",
-    "button",
-    "interrupt",
-    "player",
-    "transition",
-    "access",
-    "font",
-    "tap",
-    "frontend",
-];
-
-/// The fonts built in, as neochumby::term::font has them: Spleen, in every
-/// size.
-const FONTS: &[&str] = &["spleen-5x8", "spleen-6x12", "spleen-8x16", "spleen-12x24", "spleen-16x32"];
-/// The keys among them that are true or false:
+/// The keys among [`KEYS`] that are true or false:
 /// - `start`: the app may be the start app;
 /// - `button`: while in front, it gets the top button;
 /// - `interrupt`: false if no service may replace it in front;
@@ -74,186 +51,58 @@ const FLAGS: &[&str] = &["start", "button", "interrupt", "player"];
 /// `color`. The key's own spelling wins when both are given.
 const SPELLINGS: &[(&str, &str)] = &[("colour", "color")];
 
-/// What an app may list in `access`, as the session grants it (jail.rs);
-/// without it, an app has only its own directory and a /tmp of its own,
-/// and its `exec` a terminal:
-/// - `fb`: /dev/fb0, for its `exec` (in front), never its service, in place
-///   of a terminal: it draws the screen itself;
-/// - `touch`: the touchscreen and its calibration, likewise (in text mode,
-///   touches come on stdin without it);
-/// - `speaker`: /dev/dsp and the speaker's handover; the mute and the
-///   volume are the session's, asked for over the request pipe;
-/// - `accel`: the accelerometer;
-/// - `system`: /proc, /sys and /etc, as the app's own user sees them;
-/// - `network`: the names it needs to look hosts up (/etc/resolv.conf and
-///   /etc/hosts); without it, the session ends an app it finds with an
-///   internet socket open;
-/// - `terminal`: /dev/ptmx and /dev/pts, for a pseudo-terminal
-///   (neochumby::term);
-/// - `logs`: the Chumby's logs, read-only: the session's, /tmp's *.log
-///   and /var/log's files;
-/// - `storage`: a directory of its own that lasts across boots
-///   (NEOCHUMBY_STORAGE), shared by its exec and service,
-///   capped at 64 KiB;
-/// - `root`: no jail: it runs as root, as the session does. Listed alone,
-///   or with `fb` for an app that draws the screen itself (without it, a
-///   root app runs in text mode too).
-const ACCESS: &[&str] =
-    &["fb", "touch", "speaker", "accel", "system", "network", "terminal", "logs", "storage", "root"];
-
-/// What a value may hold: a manifest line is `key=value`, one per line.
-fn plain(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['\n', '\r', '='])
-}
-
-/// `tap`'s keys as a manifest's value: printable ASCII as it is, and \n,
-/// \r, \t, \e, \\ and \xHH for the rest (and for `=`), as
-/// neochumby::apps::unescape reads them.
-fn escape(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'\n' => out.push_str(r"\n"),
-            b'\r' => out.push_str(r"\r"),
-            b'\t' => out.push_str(r"\t"),
-            0x1b => out.push_str(r"\e"),
-            b'\\' => out.push_str(r"\\"),
-            b'=' | 0..0x20 | 0x7f.. => out.push_str(&format!(r"\x{b:02x}")),
-            _ => out.push(b as char),
+/// `key`'s value as a manifest's line has it, if it is of the key's kind;
+/// what the value says is [`Manifest::set`]'s to check.
+fn line_value(key: &str, v: &Value) -> Result<String, String> {
+    let list = |items: &[Value], one: fn(&Value) -> Option<String>, what: &str| match items {
+        [] => Err("an empty list; leave it out".to_string()),
+        _ => Ok(items.iter().map(one).collect::<Option<Vec<_>>>().ok_or(format!("not a list of {what}"))?.join(",")),
+    };
+    match (key, v) {
+        ("listen", Value::Array(a)) => list(a, |p| p.as_integer().map(|p| p.to_string()), "TCP ports"),
+        ("listen", _) => Err("not a list of TCP ports".into()),
+        ("access", Value::Array(a)) if a.iter().any(|w| w.as_str() == Some("screen")) => {
+            Err(r#""screen" is "fb" now, for an app that draws the screen itself; without it, the app runs in text mode, on a terminal"#.into())
         }
+        ("access", Value::Array(a)) => list(a, |w| w.as_str().map(str::to_string), "strings"),
+        ("access", _) => Err("not a list of strings".into()),
+        (k, Value::Boolean(b)) if FLAGS.contains(&k) => Ok(b.to_string()),
+        (k, _) if FLAGS.contains(&k) => Err("not true or false".into()),
+        ("tap", Value::String(s)) => Ok(escape(s.as_bytes())),
+        // The binary built for wasm32-wasip1, as tools/tree names it.
+        ("wasm", Value::String(s)) => Ok(format!("{s}.wasm")),
+        (_, Value::String(s)) => Ok(s.clone()),
+        _ => Err("not a string".into()),
     }
-    out
 }
 
-/// `access`'s list, checked, as one value.
-fn access(list: &[Value]) -> Result<String, String> {
-    let mut words: Vec<&str> = Vec::new();
-    for v in list {
-        match v.as_str() {
-            Some(w) if words.contains(&w) => return Err(format!("access: {w} twice")),
-            Some(w) if ACCESS.contains(&w) => words.push(w),
-            Some("screen") => {
-                return Err(r#"access: "screen" is "fb" now, for an app that draws the screen itself; without it, the app runs in text mode, on a terminal"#.into());
-            }
-            _ => return Err(format!("access: {v} is not one of {}", ACCESS.join(", "))),
-        }
-    }
-    if words.contains(&"root") && words.iter().any(|w| !matches!(*w, "root" | "fb")) {
-        return Err("access: root is everything already; list it alone, or with fb".into());
-    }
-    if words.is_empty() {
-        return Err("access: an empty list; leave it out".into());
-    }
-    Ok(words.join(","))
-}
-
-fn manifest(cargo_toml: &str) -> Result<String, String> {
+fn manifest(cargo_toml: &str) -> Result<Manifest, String> {
     let doc: Value = toml::from_str(cargo_toml).map_err(|e| format!("not TOML: {e}"))?;
     let package = doc.get("package").ok_or("no [package]")?;
     let name = package.get("name").and_then(Value::as_str).ok_or("no package name")?;
-    if !name.starts_with("neochumby-") {
-        return Err(format!("{name}: an app's crate is named neochumby-<name>"));
-    }
+    let app = name.strip_prefix("neochumby-").ok_or(format!("{name}: an app's crate is named neochumby-<name>"))?;
     let meta = package
         .get("metadata")
         .and_then(|m| m.get("neochumby"))
         .and_then(Value::as_table)
         .ok_or("no [package.metadata.neochumby]")?;
 
-    let mut out = String::new();
-    for key in KEYS {
-        let spelled = SPELLINGS.iter().filter(|(_, k)| k == key).find_map(|(s, _)| meta.get(*s));
-        let Some(v) = meta.get(*key).or(spelled) else { continue };
-        let value = match (FLAGS.contains(key), v) {
-            (_, Value::Array(a)) if *key == "listen" => {
-                let ports = a.iter().map(|p| p.as_integer().filter(|p| (1..=65535).contains(p)));
-                let ports: Option<Vec<String>> = ports.map(|p| p.map(|p| p.to_string())).collect();
-                ports.ok_or("listen: a list of TCP ports, 1 to 65535")?.join(",")
-            }
-            (_, _) if *key == "listen" => return Err("listen: not a list".into()),
-            (false, Value::Array(a)) if *key == "access" => access(a)?,
-            (false, _) if *key == "access" => return Err("access: not a list of strings".into()),
-            (false, Value::String(s)) if *key == "tap" => escape(s),
-            // The binary built for wasm32-wasip1, as tools/tree names it.
-            (false, Value::String(s)) if *key == "wasm" => format!("{s}.wasm"),
-            (false, Value::String(s)) => s.clone(),
-            (false, _) => return Err(format!("{key}: not a string")),
-            (true, Value::Boolean(b)) => b.to_string(),
-            (true, _) => return Err(format!("{key}: not true or false")),
-        };
-        if !plain(&value) {
-            return Err(format!("{key}: {value:?} is not a plain value"));
-        }
-        out.push_str(&format!("{key}={value}\n"));
-    }
-    let known = |k: &str| KEYS.contains(&k) || SPELLINGS.iter().any(|(s, _)| *s == k);
-    if let Some(unknown) = meta.keys().find(|k| !known(k)) {
-        return Err(format!("unknown key {unknown} (known: {})", KEYS.join(", ")));
-    }
-    match meta.get("neochumbyd").and_then(Value::as_str) {
-        None | Some("required" | "optional") => {}
-        Some(v) => return Err(format!(r#"neochumbyd: {v:?} is not "required" or "optional" (or leave it out)"#)),
-    }
-    if meta.contains_key("listen") && !meta.contains_key("server") {
-        return Err("listen is a server program's: set server too".into());
-    }
-    if meta.get("player").and_then(Value::as_bool) == Some(true) {
-        if !meta.contains_key("exec") {
-            return Err("player: a player is opened, so it needs an exec".into());
-        }
-        // Jailed, it plays only through the speaker it lists (or as root).
-        let listed = |w: &str| {
-            meta.get("access").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(w)))
-        };
-        if !listed("speaker") && !listed("root") {
-            return Err(r#"player: a player plays, so its access lists "speaker""#.into());
-        }
-    }
-    let fb = meta.get("access").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some("fb")));
-    for key in ["font", "tap"] {
-        if !meta.contains_key(key) {
+    let mut m = Manifest::default();
+    for (spelled, v) in meta {
+        let key = SPELLINGS.iter().find(|(s, _)| s == spelled).map_or(spelled.as_str(), |(_, k)| k);
+        if key != spelled && meta.contains_key(key) {
             continue;
         }
-        if fb {
-            return Err(format!("{key}: an app with fb draws the screen itself, and has no terminal"));
+        if !KEYS.contains(&key) {
+            return Err(format!("unknown key {key} (known: {})", KEYS.join(", ")));
         }
-        if !meta.contains_key("exec") && !meta.contains_key("wasm") {
-            return Err(format!("{key}: only an exec (or a wasm module) has a terminal"));
-        }
+        line_value(key, v).and_then(|v| m.set(key, &v)).map_err(|e| format!("{key}: {e}"))?;
     }
-    if let Some(f) = meta.get("font").and_then(Value::as_str) {
-        let file = (f.ends_with(".psf") || f.ends_with(".psfu")) && !f.contains('/') && !f.starts_with('.');
-        if !file && !FONTS.contains(&f) {
-            return Err(format!(
-                "font: {f} is not one of {}, or a .psf or .psfu file in the app's directory",
-                FONTS.join(", ")
-            ));
-        }
-    }
-    if let Some(v) = meta.get("frontend") {
-        let app = v.as_str().unwrap_or_default();
-        let valid = (1..=32).contains(&app.len())
-            && app.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-        if !valid {
-            return Err(format!("frontend: {v} is not an app's name (1-32 of a-z, 0-9, _ and -)"));
-        }
-        if !meta.contains_key("exec") {
-            return Err("frontend: a frontend is opened in its app's place, so it needs an exec".into());
-        }
-        if name.strip_prefix("neochumby-") == Some(app) {
-            return Err("frontend: an app is its own frontend already".into());
-        }
-    }
-    if meta.contains_key("wasm") && meta.contains_key("exec") {
-        return Err("wasm: an app's front is its exec or its wasm module, not both".into());
-    }
-    if meta.contains_key("companion") && !meta.contains_key("neochumbyd") {
-        return Err(r#"companion: only a neochumbyd runs it; set neochumbyd = "required" or "optional""#.into());
-    }
-    if out.is_empty() {
+    if meta.is_empty() {
         return Err("[package.metadata.neochumby] sets nothing".into());
     }
-    Ok(out)
+    m.check(app)?;
+    Ok(m)
 }
 
 fn main() -> ExitCode {
@@ -275,7 +124,13 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::manifest;
+    fn manifest(cargo_toml: &str) -> Result<String, String> {
+        super::manifest(cargo_toml).map(|m| {
+            // What it writes is what all who read one take.
+            assert_eq!(neochumby_proto::Manifest::parse(&m.to_string()).as_ref(), Ok(&m));
+            m.to_string()
+        })
+    }
 
     #[test]
     fn writes_the_keys_in_order() {
@@ -352,7 +207,7 @@ mod tests {
         for bad in [r#"access = "screen""#, r#"access = ["disk"]"#, r#"access = ["fb", "fb"]"#, "access = []"] {
             assert!(manifest(&wrap(bad)).unwrap_err().starts_with("access:"), "{bad}");
         }
-        assert_eq!(manifest(&wrap(r#"access = ["root", "fb"]"#)).unwrap(), "access=root,fb\n");
+        assert_eq!(manifest(&wrap(r#"access = ["root", "fb"]"#)).unwrap(), "access=fb,root\n");
         assert!(manifest(&wrap(r#"access = ["root", "touch"]"#)).unwrap_err().contains("alone"));
         // The old word for fb, refused with what replaced it.
         let e = manifest(&wrap(r#"access = ["screen", "touch"]"#)).unwrap_err();
@@ -409,10 +264,7 @@ mod tests {
             let e = manifest(&wrap(&format!("exec = \"neochumby-x\"\nplayer = true\n{access}"))).unwrap_err();
             assert!(e.starts_with("player:") && e.contains("speaker"), "{e}");
         }
-        assert_eq!(
-            manifest(&wrap("service = \"neochumby-x\"\nplayer = false")).unwrap(),
-            "service=neochumby-x\nplayer=false\n"
-        );
+        assert_eq!(manifest(&wrap("service = \"neochumby-x\"\nplayer = false")).unwrap(), "service=neochumby-x\n");
         assert!(manifest(&wrap("exec = \"neochumby-x\"\nplayer = \"yes\"")).is_err());
     }
 

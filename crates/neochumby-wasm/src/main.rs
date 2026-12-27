@@ -15,10 +15,10 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use neochumby_proto::manifest::{Manifest, Word};
 #[cfg(target_os = "linux")]
 use neochumby_sys::lockdown;
 use neochumby_wasm::host::{Host, Input};
-use neochumby_wasm::manifest::Manifest;
 use neochumby_wasm::{ADDRESS_SPACE, MAX_PAGES, STACK, TRUSTED_ENV, WASM_ENV};
 
 /// Elsewhere than Linux (a Mac, building the workspace) there's nothing to
@@ -116,14 +116,14 @@ mod devices {
 /// lock-down.
 #[cfg(target_arch = "arm")]
 fn grant_devices(host: &mut Host, manifest: &Manifest) -> Result<(), String> {
-    if manifest.grants("fb") {
+    if manifest.access.has(Word::Fb) {
         let fb = neochumby::fb::Fb::open().map_err(|e| format!("the screen: {e}"))?;
         host.screen = Some(Box::new(devices::Screen565(fb)));
     }
-    if manifest.grants("touch") {
+    if manifest.access.has(Word::Touch) {
         host.touch = Some(Box::new(devices::Touches(neochumby::input::Touchscreen::open(), Default::default())));
     }
-    if manifest.grants("accel") {
+    if manifest.access.has(Word::Accel) {
         let mut a = neochumby::input::Accel::open();
         host.accel = Some(Box::new(move || a.read()));
     }
@@ -134,7 +134,7 @@ fn grant_devices(host: &mut Host, manifest: &Manifest) -> Result<(), String> {
 /// only.
 #[cfg(not(target_arch = "arm"))]
 fn grant_devices(_: &mut Host, manifest: &Manifest) -> Result<(), String> {
-    match ["fb", "touch", "accel"].into_iter().find(|w| manifest.grants(w)) {
+    match [Word::Fb, Word::Touch, Word::Accel].into_iter().find(|w| manifest.access.has(*w)) {
         Some(w) => Err(format!("\"{w}\": there is no {w} here")),
         None => Ok(()),
     }
@@ -203,7 +203,10 @@ fn main() -> ExitCode {
     };
     let dir = wasm_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let name = app_name(&dir);
-    let manifest = Manifest::parse(&std::fs::read_to_string(dir.join("manifest")).unwrap_or_default(), &dir);
+    let manifest = match Manifest::read(&dir) {
+        Ok(m) => m,
+        Err(e) => return refuse(&name, &format!("its manifest: {e}")),
+    };
     let trusted = std::env::var(TRUSTED_ENV).as_deref() == Ok("1");
 
     let random: Box<dyn Read> = match File::open("/dev/urandom") {
@@ -223,7 +226,7 @@ fn main() -> ExitCode {
         Ok(b) => b,
         Err(e) => return refuse(&name, &format!("{}: {e}", wasm_path.display())),
     };
-    let aot = manifest.aot.as_ref().and_then(|p| std::fs::read(p).ok());
+    let aot = manifest.aot.as_ref().and_then(|a| std::fs::read(dir.join(&a.file)).ok());
     let rt = match neochumby_wamr::Runtime::init() {
         Ok(rt) => rt,
         Err(e) => return refuse(&name, &e.to_string()),

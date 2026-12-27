@@ -105,13 +105,13 @@ mod tests {
         let wait = Duration::from_secs(10);
 
         let chumby = Identity::generate().unwrap();
-        api.state.add("den", &chumby.public(), false).unwrap();
+        api.state.add(&"den".parse().unwrap(), &chumby.public(), false).unwrap();
         let mut s = Session::connect(line.open(wait).unwrap(), &chumby, &server_key).unwrap();
-        s.send(&Msg::Hello { name: "den".into() }).unwrap();
+        s.send(&Msg::Hello { version: neochumby_proto::VERSION, name: "den".parse().unwrap() }).unwrap();
         assert_eq!(s.recv().unwrap(), Msg::Welcome);
         // Another key, not registered, is told so.
         let mut u = Session::connect(line.open(wait).unwrap(), &Identity::generate().unwrap(), &server_key).unwrap();
-        u.send(&Msg::Hello { name: "den".into() }).unwrap();
+        u.send(&Msg::Hello { version: neochumby_proto::VERSION, name: "den".parse().unwrap() }).unwrap();
         assert_eq!(u.recv().unwrap(), Msg::Unpaired);
         std::fs::remove_dir_all(&d).unwrap();
     }

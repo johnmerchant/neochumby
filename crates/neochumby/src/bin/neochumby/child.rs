@@ -109,7 +109,7 @@ impl<'a> Launch<'a> {
         let (pipe, theirs) = Pipe::pair()?;
         self.keep.push(theirs.as_raw_fd());
         self.env.push((session::ENV.into(), theirs.as_raw_fd().to_string()));
-        self.env.push((session::NAME_ENV.into(), neochumby::conf::name()));
+        self.env.push((session::NAME_ENV.into(), neochumby::conf::name().into()));
         if let Some(kib) = stick_free_kib() {
             self.env.push((session::STICK_FREE_ENV.into(), kib.to_string()));
         }

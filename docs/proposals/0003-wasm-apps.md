@@ -368,7 +368,8 @@ compile there. GET APPS on the Chumby itself needs neochumbyd.
 | `wasm=<file>.wasm`, `aot=<file>.aot`, `aot-key=...` | the tree's manifest | written by tools/tree and neochumbyd |
 | `source=catalog` | the tree's manifest | written by the installer only; such an app is refused on 2.6.16 unless trusted |
 
-The schema lives in one place, `neochumby-manifest`, as now.
+The schema lives in one place, `neochumby_proto::manifest`, which
+`neochumby-manifest`, neochumbyd, the session and the runner share.
 
 ## The work, in pull requests
 

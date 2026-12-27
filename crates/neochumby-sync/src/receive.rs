@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::io;
 
-use neochumby_proto::Msg;
-use neochumby_proto::dev::NEEDS_RESTART;
+use neochumby_proto::dev::clean_line;
+use neochumby_proto::{Msg, SyncDone};
 
 use crate::stick::{Set, Stick};
 use crate::{Clock, Entry, Link, Timing, invalid, manifest, next, recv_manifest, unexpected};
@@ -30,9 +30,7 @@ pub enum Outcome {
 pub fn round(s: &mut dyn Link, stick: &Stick, t: Timing) -> io::Result<Outcome> {
     let r = run(s, stick, &t.start());
     if let Err(e) = &r {
-        let mut detail = e.to_string();
-        detail.truncate(1000);
-        let _ = s.send(&Msg::SyncDone { ok: false, detail });
+        let _ = s.send(&Msg::SyncDone(SyncDone::Failed(clean_line(&e.to_string()))));
     }
     r
 }
@@ -40,7 +38,7 @@ pub fn round(s: &mut dyn Link, stick: &Stick, t: Timing) -> io::Result<Outcome> 
 fn run(s: &mut dyn Link, stick: &Stick, wait: &Clock) -> io::Result<Outcome> {
     if stick.held() {
         // Told, for a `neochumbyd sync` that may be waiting.
-        s.send(&Msg::SyncDone { ok: false, detail: "rolled back: held until `neochumby-sync resume`".into() })?;
+        s.send(&Msg::SyncDone(SyncDone::Failed("rolled back: held until `neochumby-sync resume`".into())))?;
         return Ok(Outcome::Held);
     }
     stick.mounted()?;
@@ -50,16 +48,17 @@ fn run(s: &mut dyn Link, stick: &Stick, wait: &Clock) -> io::Result<Outcome> {
         None => stick.current().map_or(Set::A, Set::other),
     };
     if stick.running == Some(target) {
-        let detail = format!("{NEEDS_RESTART}set {} is running, and is the one to write", target.name());
-        s.send(&Msg::SyncDone { ok: false, detail })?;
+        let detail = format!("set {} is running, and is the one to write", target.name());
+        s.send(&Msg::SyncDone(SyncDone::NeedsRestart(detail)))?;
         return Ok(Outcome::WaitingForRestart(target));
     }
-    let digest = live.as_ref().map_or([0; 32], |(_, m)| manifest::digest(m));
-    s.send(&Msg::SyncHave { live: digest })?;
+    s.send(&Msg::SyncHave { live: live.as_ref().map(|(_, m)| manifest::digest(m)) })?;
     match next(s, wait)? {
         Msg::SyncUpToDate => return Ok(Outcome::UpToDate),
         Msg::SyncWant => {}
-        Msg::SyncDone { detail, .. } => return Err(invalid(format!("neochumbyd will not send its tree: {detail}"))),
+        Msg::SyncRefused(why) => {
+            return Err(invalid(format!("neochumbyd will not send its tree: {}", clean_line(&why))));
+        }
         m => return Err(unexpected(&m)),
     }
 
@@ -108,6 +107,6 @@ fn run(s: &mut dyn Link, stick: &Stick, wait: &Clock) -> io::Result<Outcome> {
     stick.flip(target)?;
     let files = tree.len();
     let detail = format!("set {} live: {received} of {files} files sent, {bytes} bytes", target.name());
-    s.send(&Msg::SyncDone { ok: true, detail })?;
+    s.send(&Msg::SyncDone(SyncDone::Live(detail)))?;
     Ok(Outcome::Flipped { to: target, files, received, bytes })
 }

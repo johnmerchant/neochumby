@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use neochumby_proto::Sha256;
 use ring::digest::{Context, SHA256};
 
 use crate::disk::{Disk, Kind, Output, RealDisk};
@@ -279,7 +280,7 @@ impl Stick {
             match self.check(s) {
                 Ok(m) => {
                     let bytes: u64 = m.iter().map(|e| e.size).sum();
-                    let d = neochumby_proto::hex(&manifest::digest(&m));
+                    let d = manifest::digest(&m).to_string();
                     out.push_str(&format!(
                         "{}: complete, {} files, {bytes} bytes, {}{tags}\n",
                         s.name(),
@@ -435,7 +436,7 @@ fn write_hashed(
         h.update(&chunk);
         got += chunk.len() as u64;
     }
-    if h.finish().as_ref() != e.sha256 {
+    if Sha256::from(h.finish()) != e.sha256 {
         return Err(invalid(format!("{}: its SHA-256 does not match", e.path)));
     }
     Ok(())
@@ -452,7 +453,7 @@ impl Drop for Writer<'_> {
 }
 
 /// A file's size and SHA-256, read in full, `read(n)` told of each part.
-fn hash_file(disk: &dyn Disk, p: &Path, read: &mut dyn FnMut(u64)) -> io::Result<(u64, [u8; 32])> {
+fn hash_file(disk: &dyn Disk, p: &Path, read: &mut dyn FnMut(u64)) -> io::Result<(u64, Sha256)> {
     let mut f = disk.open(p)?;
     let mut h = Context::new(&SHA256);
     let mut buf = vec![0u8; 64 << 10];
@@ -467,7 +468,7 @@ fn hash_file(disk: &dyn Disk, p: &Path, read: &mut dyn FnMut(u64)) -> io::Result
             }
         }
     }
-    Ok((n, h.finish().as_ref().try_into().expect("32 bytes")))
+    Ok((n, h.finish().into()))
 }
 
 /// Whether the stick has room for what `tree` still needs, once `dir` holds
@@ -840,7 +841,7 @@ pub(crate) mod tests {
         let root = tempdir("full");
         let mut st = Stick::new(root.join("neochumby"), None);
         st.limits = Limits { max_files: 10, max_file: u64::MAX, max_total: u64::MAX };
-        let huge = Entry { path: "neochumby".into(), size: 1 << 60, sha256: [0; 32] };
+        let huge = Entry { path: "neochumby".into(), size: 1 << 60, sha256: Sha256::new([0; 32]) };
         let e = st.begin(Set::A, &[huge], &[]).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
         fs::remove_dir_all(&root).unwrap();

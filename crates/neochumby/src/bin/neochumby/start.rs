@@ -60,7 +60,7 @@ pub mod tests {
     pub fn app(name: &str, start: bool) -> App {
         App {
             dir: PathBuf::from("/nowhere").join(name),
-            name: name.into(),
+            name: name.parse().unwrap(),
             title: Some(name.to_uppercase()),
             exec: Some(PathBuf::from("/nowhere").join(name).join(name)),
             color: 0,
@@ -87,8 +87,8 @@ pub mod tests {
         apps[3].needs = Needs::Required;
         let name = |a: Option<&App>| a.map(|a| a.name.clone());
 
-        assert_eq!(name(choose(&apps, Some(("settings", "wx")))), Some("wx".into()));
-        assert_eq!(name(choose(&apps, None)), Some("home".into()));
+        assert_eq!(name(choose(&apps, Some(("settings", "wx")))), Some("wx".parse().unwrap()));
+        assert_eq!(name(choose(&apps, None)), Some("home".parse().unwrap()));
         // Refused: no start = true, not in the tree, or not runnable here
         // (no neochumbyd is paired on a host).
         assert_eq!(eligible(&apps, "doom").err(), Some("its manifest doesn't say start = true"));
@@ -97,8 +97,8 @@ pub mod tests {
         apps[1].button = true;
         assert!(eligible(&apps, "wx").is_err());
         apps[1].button = false;
-        assert_eq!(name(choose(&apps, Some(("settings", "doom")))), Some("home".into()));
-        assert_eq!(name(choose(&apps, Some(("settings", "gone")))), Some("home".into()));
+        assert_eq!(name(choose(&apps, Some(("settings", "doom")))), Some("home".parse().unwrap()));
+        assert_eq!(name(choose(&apps, Some(("settings", "gone")))), Some("home".parse().unwrap()));
         // No exec: not even home.
         apps[0].exec = None;
         assert_eq!(name(choose(&apps, Some(("settings", "doom")))), None);

@@ -327,7 +327,7 @@ impl Service {
                 if began
                     && !self.paused
                     && let Some(p) = self.pipe.as_mut()
-                    && !p.try_send(&neochumby::session::Request::Open(APP.into()).line())
+                    && !p.try_send(&neochumby::session::Request::Open(APP.parse().expect("a name")).line())
                 {
                     eprintln!("neochumby-airplay: couldn't ask the session to open {APP}");
                 }

@@ -39,7 +39,8 @@ pub struct Terminal {
 
 /// The font for `app`: the owner's, else its own, else the default.
 fn font_for(app: &App, look: &Look) -> (String, Font) {
-    for name in [look.font.as_deref(), app.font.as_deref()].into_iter().flatten() {
+    let own = app.font.as_ref().map(ToString::to_string);
+    for name in [look.font.as_deref(), own.as_deref()].into_iter().flatten() {
         match Font::named(name, &app.dir) {
             Ok(f) if neochumby::term::vt::fits(&f) => return (name.to_string(), f),
             Ok(f) => eprintln!(

@@ -16,13 +16,13 @@
 //! - **Sync:** neochumbyd sends [`Msg::SyncNow`](crate::Msg::SyncNow), and
 //!   the session's neochumby-sync starts a round at once. A round that can't
 //!   start because the set it would write is running says
-//!   [`NEEDS_RESTART`] in its `SyncDone`.
+//!   [`SyncDone::NeedsRestart`](crate::SyncDone::NeedsRestart).
 //! - **Screenshot:** neochumbyd sends [`Msg::Shot`](crate::Msg::Shot); the
 //!   session answers [`Msg::Screen`](crate::Msg::Screen), then the
 //!   framebuffer as `Data` of at most [`SHOT_CHUNK`] bytes each.
 //! - **Input**, only on a Chumby whose owner set `dev=on` on its neochumbyd
-//!   ([`Settings::dev`](crate::Settings::dev)): neochumbyd sends [`Msg::Tap`](crate::Msg::Tap)
-//!   or [`Msg::Button`](crate::Msg::Button), and the Chumby answers each
+//!   ([`Settings::dev`](crate::Settings::dev)): neochumbyd sends each
+//!   [`Input`] as a [`Msg::Input`](crate::Msg::Input), and the Chumby answers
 //!   with [`Msg::Done`](crate::Msg::Done), a tap once it has let go. A tap
 //!   is written to the touchscreen's input device, so every reader sees it
 //!   as a real touch; a button press goes where a real one would, except
@@ -40,9 +40,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-/// What a `SyncDone` starts with when no round can start until the Chumby
-/// restarts: the set it would write is the one running.
-pub const NEEDS_RESTART: &str = "restart first: ";
+use crate::ScreenSize;
+
 /// The longest log line kept, in bytes; longer ones are cut (at a
 /// character boundary) and end in [`CUT`].
 pub const MAX_LINE: usize = 512;
@@ -57,11 +56,39 @@ pub const BATCH_LINES: usize = 64;
 pub const SHOT_CHUNK: usize = 32768;
 /// The largest screen neochumbyd takes: 640x480 (the Chumby's is 320x240).
 pub const MAX_SHOT_PIXELS: usize = 640 * 480;
-/// The longest a [`Msg::Tap`](crate::Msg::Tap) holds the screen.
+/// The longest an [`Input::Tap`] holds the screen.
 pub const MAX_HOLD_MS: u16 = 10_000;
 /// How long `neochumbyd button NAME tap` holds the button: a few of the
 /// session's 50 ms looks at it.
 pub const BUTTON_TAP_MS: u64 = 300;
+
+/// Something done to a Chumby from its neochumbyd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// A touch at `x`, `y` in screen pixels, held down for `hold`, or only
+    /// touched if that is 0.
+    Tap { x: u16, y: u16, hold: Hold },
+    /// The top button pressed, or let go.
+    Button { down: bool },
+}
+
+/// How long a tap holds the screen: at most [`MAX_HOLD_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hold(u16);
+
+impl Hold {
+    pub fn ms(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<u16> for Hold {
+    type Error = String;
+    fn try_from(ms: u16) -> Result<Hold, String> {
+        if ms > MAX_HOLD_MS { Err(format!("a tap holds at most {MAX_HOLD_MS} ms")) } else { Ok(Hold(ms)) }
+    }
+}
+
 /// `line` as it is sent and kept: at most [`MAX_LINE`] bytes, without
 /// control characters (a tab stays), so a log printed on a terminal can't
 /// drive it.
@@ -196,26 +223,26 @@ pub fn shot_chunks(pixels: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// neochumbyd's side of a screenshot: the `Data` after a `Msg::Screen`,
 /// put together, refusing more than the screen said.
 pub struct ShotIn {
-    pub width: u16,
-    pub height: u16,
+    pub size: ScreenSize,
     pixels: Vec<u8>,
 }
 
 impl ShotIn {
-    /// For a `Msg::Screen`; None if no screen came, or too big a one.
-    pub fn new(width: u16, height: u16) -> Option<ShotIn> {
-        let n = width as usize * height as usize;
-        (n > 0 && n <= MAX_SHOT_PIXELS).then(|| ShotIn { width, height, pixels: Vec::with_capacity(n * 2) })
+    /// For a `Msg::Screen`; None if it is too big a one.
+    pub fn new(size: ScreenSize) -> Option<ShotIn> {
+        let n = size.pixels();
+        (n <= MAX_SHOT_PIXELS).then(|| ShotIn { size, pixels: Vec::with_capacity(n * 2) })
     }
 
-    fn size(&self) -> usize {
-        self.width as usize * self.height as usize * 2
+    /// How many bytes its pixels are.
+    fn len(&self) -> usize {
+        self.size.pixels() * 2
     }
 
     /// Takes one `Data`; Err if it goes past the screen's size, or is
     /// bigger than [`SHOT_CHUNK`].
     pub fn add(&mut self, d: &[u8]) -> Result<(), &'static str> {
-        if d.len() > SHOT_CHUNK || self.pixels.len() + d.len() > self.size() {
+        if d.len() > SHOT_CHUNK || self.pixels.len() + d.len() > self.len() {
             return Err("more screen than it said");
         }
         self.pixels.extend_from_slice(d);
@@ -224,7 +251,7 @@ impl ShotIn {
 
     /// The pixels, once they have all come.
     pub fn done(&self) -> Option<&[u8]> {
-        (self.pixels.len() == self.size()).then_some(&self.pixels)
+        (self.pixels.len() == self.len()).then_some(&self.pixels)
     }
 }
 
@@ -281,8 +308,9 @@ mod tests {
 
     #[test]
     fn a_shot_comes_together_and_no_bigger() {
+        let shot = |w, h| ShotIn::new(ScreenSize::new(w, h).unwrap());
         let pixels: Vec<u8> = (0..320 * 240 * 2).map(|i| i as u8).collect();
-        let mut s = ShotIn::new(320, 240).unwrap();
+        let mut s = shot(320, 240).unwrap();
         let mut n = 0;
         for c in shot_chunks(&pixels) {
             assert!(s.done().is_none());
@@ -292,8 +320,8 @@ mod tests {
         assert_eq!(n, 5);
         assert_eq!(s.done(), Some(&pixels[..]));
         assert!(s.add(&[0]).is_err());
-        assert!(ShotIn::new(0, 240).is_none());
-        assert!(ShotIn::new(4096, 4096).is_none());
-        assert!(ShotIn::new(2, 2).unwrap().add(&[0; 9]).is_err());
+        assert!(ScreenSize::new(0, 240).is_none());
+        assert!(shot(4096, 4096).is_none());
+        assert!(shot(2, 2).unwrap().add(&[0; 9]).is_err());
     }
 }

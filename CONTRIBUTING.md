@@ -444,7 +444,9 @@ transition = "neochumby-x-wipe"      # optional: animates switches between apps
 ```
 
 `tools/tree` checks the table and writes the tree's `manifest` from it
-(`neochumby-manifest`). An app with a `companion` must also say
+(`neochumby-manifest`), in the one format every reader shares
+(`neochumby_proto::manifest`): a key or a word that isn't in it is refused,
+and the Chumby leaves out an app whose manifest it can't read. An app with a `companion` must also say
 `neochumbyd = "required"` or `"optional"`: it is never inferred. A
 `files/` directory beside `Cargo.toml`, optional, is copied into the app's
 directory as it is (icons, configuration). An app in its own repository
@@ -631,7 +633,7 @@ which the image hasn't got yet) can't run in a jail. An app with `speaker` may a
 carry on:
 - `play <url>` plays an `http://` stream (no TLS) of at most 200 bytes.
   It may hold only the characters a URL may hold unescaped
-  (`neochumby::session::valid_url`). The session runs `/usr/bin/btplay
+  (`neochumby::session::StreamUrl`). The session runs `/usr/bin/btplay
   --start-daemon <url>` as root, with the URL as one argument and no
   shell. A line that isn't such a URL is ignored, like any unknown line.
 - `play off` stops your app's stream (`btplay --passthru=stop`).
@@ -952,7 +954,7 @@ repository of its own, can take its place:
   this repository needs it there. Its
   `frontend` module has the messages, and its `VERSION` their protocol's
   version: messages are only ever added, and one a frontend doesn't know
-  is skipped.
+  comes as `Received::Unknown`, to be passed over.
 - **Connect** with `neochumby::service::connect(neochumby_airplay_proto::APP)`.
   The service says `Hello`, then everything it knows: whether it has its
   receiver, the receiver's name, the track, the cover (RGB565, at most
@@ -972,13 +974,15 @@ repository of its own, can take its place:
 use std::time::Instant;
 
 use neochumby_airplay_proto::frontend::{NowPlaying, ToFrontend, ToService};
-use neochumby_airplay_proto::{APP, Control, Reader, send};
+use neochumby_airplay_proto::{APP, Control, Reader, Received, send};
 
 fn main() -> std::io::Result<()> {
     let mut sock = neochumby::service::connect(APP)?;
     // What's playing, as it changes.
     let (mut reader, mut np) = (Reader::default(), NowPlaying::default());
     while let Some(m) = reader.next::<ToFrontend>(&mut sock)? {
+        // A newer service's: nothing this frontend knows.
+        let Received::Message(m) = m else { continue };
         np.apply(m, Instant::now());
         println!("{} - {} ({:?})", np.track.artist, np.track.title, np.state.play);
     }

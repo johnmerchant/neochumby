@@ -6,8 +6,9 @@
 //!   paired/<key>      a Chumby: file named for its public key (hex), holding
 //!                     its name. `neochumbyd add` writes it, as a stick is
 //!                     made; no connection can
-//!   config/<name>     a Chumby's settings, key=value lines (`start=<app>`),
-//!                     sent to it on every connection (`Msg::Config`). Kept
+//!   config/<name>     a Chumby's settings (neochumby_proto::Settings),
+//!                     key=value lines (`start=<app>`), sent to it on every
+//!                     connection (`Msg::Config`). Kept
 //!                     by name, so a stick made again under its name keeps
 //!                     them
 //!   owner-token       the owner's token (0640, the state directory's
@@ -30,15 +31,14 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use neochumby_proto::settings::{self, Settings};
-use neochumby_proto::{Identity, PublicKey, hex, unhex_key, valid_name};
+use neochumby_proto::{Identity, Name, PublicKey, Settings, hex};
 
 #[derive(Clone)]
 pub struct State {
     dir: PathBuf,
 }
 
-fn bad(what: &str) -> io::Error {
+fn bad(what: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_string())
 }
 
@@ -98,7 +98,7 @@ impl State {
     /// who can't read `identity`), else from `identity`, made if need be.
     pub fn public_key(&self) -> io::Result<PublicKey> {
         match std::fs::read_to_string(self.dir.join("identity.pub")) {
-            Ok(s) => unhex_key(s.trim()),
+            Ok(s) => s.trim().parse().map_err(|e| bad(format!("identity.pub: {e}"))),
             Err(_) => Ok(self.identity()?.public()),
         }
     }
@@ -107,7 +107,7 @@ impl State {
     pub fn publish_key(&self, key: &PublicKey) -> io::Result<()> {
         let path = self.dir.join("identity.pub");
         let tmp = path.with_extension("pub.new");
-        std::fs::write(&tmp, format!("{}\n", hex(key)))?;
+        std::fs::write(&tmp, format!("{key}\n"))?;
         std::fs::rename(tmp, path)
     }
 
@@ -183,19 +183,20 @@ impl State {
     }
 
     /// The name `key` paired under, if it has.
-    pub fn paired(&self, key: &PublicKey) -> Option<String> {
-        let name = std::fs::read_to_string(self.dir.join("paired").join(hex(key))).ok()?;
-        let name = name.trim();
-        valid_name(name).then(|| name.to_string())
+    pub fn paired(&self, key: &PublicKey) -> Option<Name> {
+        std::fs::read_to_string(self.pair_file(key)).ok()?.trim().parse().ok()
     }
 
-    /// (name, key) of each paired Chumby.
-    pub fn pairs(&self) -> io::Result<Vec<(String, String)>> {
+    fn pair_file(&self, key: &PublicKey) -> PathBuf {
+        self.dir.join("paired").join(key.to_string())
+    }
+
+    /// (name, key) of each paired Chumby, in name order.
+    pub fn pairs(&self) -> io::Result<Vec<(Name, PublicKey)>> {
         let mut out = Vec::new();
         for e in std::fs::read_dir(self.dir.join("paired"))?.flatten() {
-            let key = e.file_name().to_string_lossy().into_owned();
-            if let Ok(k) = unhex_key(&key)
-                && let Some(name) = self.paired(&k)
+            if let Ok(key) = e.file_name().to_string_lossy().parse()
+                && let Some(name) = self.paired(&key)
             {
                 out.push((name, key));
             }
@@ -206,77 +207,59 @@ impl State {
 
     /// Registers `key` as the Chumby `name`: how a stick gets in. Another
     /// key under `name`, or `key` under another name, stays unless `replace`.
-    pub fn add(&self, name: &str, key: &PublicKey, replace: bool) -> io::Result<()> {
-        if !valid_name(name) {
-            return Err(bad("a Chumby's name is 1-32 of a-z, 0-9, _ and -"));
-        }
-        let hexed = hex(key);
+    pub fn add(&self, name: &Name, key: &PublicKey, replace: bool) -> io::Result<()> {
         let pairs = self.pairs()?;
         if !replace {
-            if let Some((_, old)) = pairs.iter().find(|(n, k)| n == name && *k != hexed) {
-                return Err(bad(&format!(
+            if let Some((_, old)) = pairs.iter().find(|(n, k)| n == name && k != key) {
+                return Err(bad(format!(
                     "{name} is already registered, with key {old}; to put this one in its place, use --replace"
                 )));
             }
-            if let Some((other, _)) = pairs.iter().find(|(n, k)| n != name && *k == hexed) {
-                return Err(bad(&format!("that key is already registered as {other}; --replace moves it to {name}")));
+            if let Some((other, _)) = pairs.iter().find(|(n, k)| n != name && k == key) {
+                return Err(bad(format!("that key is already registered as {other}; --replace moves it to {name}")));
             }
         }
         for (n, k) in &pairs {
-            if (n == name || *k == hexed) && !(n == name && *k == hexed) {
-                std::fs::remove_file(self.dir.join("paired").join(k))?;
+            if (n == name || k == key) && !(n == name && k == key) {
+                std::fs::remove_file(self.pair_file(k))?;
             }
         }
-        let path = self.dir.join("paired").join(&hexed);
+        let path = self.pair_file(key);
         let tmp = path.with_extension("new");
         std::fs::write(&tmp, format!("{name}\n"))?;
         std::fs::rename(tmp, path)
     }
 
-    pub fn forget(&self, name: &str) -> io::Result<()> {
+    pub fn forget(&self, name: &Name) -> io::Result<()> {
         for (n, key) in self.pairs()? {
-            if n == name {
-                std::fs::remove_file(self.dir.join("paired").join(key))?;
+            if n == *name {
+                std::fs::remove_file(self.pair_file(&key))?;
             }
         }
         Ok(())
     }
 
-    /// `name`'s settings, as sent to it.
-    pub fn settings(&self, name: &str) -> Settings {
-        Settings::from_pairs(self.config(name))
-    }
-
-    /// `name`'s settings as pairs, in the order they were set.
-    pub fn config(&self, name: &str) -> Vec<(String, String)> {
-        if !valid_name(name) {
-            return Vec::new();
+    /// `name`'s settings, as sent to it. A line of its file that isn't a
+    /// setting is left out, and said.
+    pub fn settings(&self, name: &Name) -> Settings {
+        let path = self.dir.join("config").join(name);
+        let (settings, wrong) = Settings::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+        for w in wrong {
+            eprintln!("neochumbyd: {}: {w}", path.display());
         }
-        let s = std::fs::read_to_string(self.dir.join("config").join(name)).unwrap_or_default();
-        s.lines()
-            .filter_map(|l| l.split_once('='))
-            .filter(|(k, v)| settings::valid(k, v))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
+        settings
     }
 
     /// Sets one of a paired Chumby's settings; an empty value removes it.
-    pub fn set(&self, name: &str, key: &str, value: &str) -> io::Result<()> {
+    pub fn set(&self, name: &Name, key: &str, value: &str) -> io::Result<()> {
         if !self.pairs()?.iter().any(|(n, _)| n == name) {
             return Err(bad("no Chumby paired under that name"));
         }
-        // An empty value removes the key, whatever it is.
-        let check = if value.is_empty() { Settings::check_key(key) } else { Settings::check(key, value) };
-        check.map_err(|e| bad(&e))?;
-        let mut c = self.config(name);
-        c.retain(|(k, _)| k != key);
-        if !value.is_empty() {
-            c.push((key.into(), value.into()));
-        }
-        let body: String = c.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let mut settings = self.settings(name);
+        if value.is_empty() { settings.unset(key) } else { settings.set(key, value) }.map_err(bad)?;
         let path = self.dir.join("config").join(name);
         let tmp = path.with_extension("new");
-        std::fs::write(&tmp, body)?;
+        std::fs::write(&tmp, settings.to_string())?;
         std::fs::rename(tmp, path)
     }
 }
@@ -298,28 +281,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let st = State::open(dir.clone()).unwrap();
         let key = Identity::generate().unwrap().public();
-        assert!(st.set("kitchen", "start", "wx").is_err(), "not paired");
-        std::fs::write(dir.join("paired").join(hex(&key)), "kitchen\n").unwrap();
+        let kitchen: Name = "kitchen".parse().unwrap();
+        let set = |k, v| st.set(&kitchen, k, v);
+        let file = || std::fs::read_to_string(dir.join("config/kitchen")).unwrap();
+        assert!(set("start", "wx").is_err(), "not paired");
+        std::fs::write(dir.join("paired").join(key.to_string()), "kitchen\n").unwrap();
 
-        st.set("kitchen", "start", "wx").unwrap();
-        st.set("kitchen", "theme", "dark").unwrap();
-        st.set("kitchen", "start", "home").unwrap();
-        assert_eq!(st.config("kitchen"), [("theme".into(), "dark".into()), ("start".into(), "home".into())]);
-        st.set("kitchen", "theme", "").unwrap();
-        assert_eq!(st.config("kitchen"), [("start".to_string(), "home".to_string())]);
+        set("start", "wx").unwrap();
+        set("theme", "dark").unwrap();
+        set("start", "home").unwrap();
+        assert_eq!(file(), "start=home\ntheme=dark\n");
+        set("theme", "").unwrap();
+        assert_eq!(file(), "start=home\n");
 
-        assert!(st.set("kitchen", "Home", "wx").is_err());
-        assert!(st.set("kitchen", "start", "w x").is_err());
-        assert!(st.set("kitchen", "start", "a\nb=c").is_err());
+        assert!(set("Home", "wx").is_err());
+        assert!(set("start", "w x").is_err());
+        assert!(set("start", "a\nb=c").is_err());
         // Typed settings take only their own values.
-        assert!(st.set("kitchen", "dev", "yes").is_err());
-        st.set("kitchen", "dev", "on").unwrap();
-        assert!(st.settings("kitchen").dev);
-        st.set("kitchen", "dev", "").unwrap();
+        assert!(set("dev", "yes").is_err());
+        assert_eq!(file(), "start=home\n");
+        set("dev", "on").unwrap();
+        assert!(st.settings(&kitchen).dev);
+        set("dev", "").unwrap();
         // Keys of its own are an owner's to add.
-        st.set("kitchen", "theme", "dark").unwrap();
-        assert_eq!(st.settings("kitchen").other, [("theme".to_string(), "dark".to_string())]);
-        assert!(st.config("../kitchen").is_empty());
+        set("theme", "dark").unwrap();
+        assert_eq!(st.settings(&kitchen).get("theme").as_deref(), Some("dark"));
+        // A line edited wrong loses only itself.
+        std::fs::write(dir.join("config/kitchen"), "start=No.App\ntheme=dark\n").unwrap();
+        assert_eq!(st.settings(&kitchen).to_string(), "theme=dark\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -372,27 +361,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let st = State::open(dir.clone()).unwrap();
         let (k1, k2) = (Identity::generate().unwrap().public(), Identity::generate().unwrap().public());
-        assert!(st.add("Den!", &k1, false).is_err(), "not a name");
-        st.add("den", &k1, false).unwrap();
+        let (den, attic) = ("den".parse().unwrap(), "attic".parse().unwrap());
+        st.add(&den, &k1, false).unwrap();
         assert_eq!(st.paired(&k1).as_deref(), Some("den"));
         // Again, the same: nothing changes.
-        st.add("den", &k1, false).unwrap();
+        st.add(&den, &k1, false).unwrap();
         assert_eq!(st.pairs().unwrap().len(), 1);
 
         // Another key under the name replaces it only when asked to.
-        let e = st.add("den", &k2, false).unwrap_err().to_string();
-        assert!(e.contains("--replace") && e.contains(&hex(&k1)), "{e}");
+        let e = st.add(&den, &k2, false).unwrap_err().to_string();
+        assert!(e.contains("--replace") && e.contains(&k1.to_string()), "{e}");
         assert_eq!(st.paired(&k1).as_deref(), Some("den"));
-        st.add("den", &k2, true).unwrap();
+        st.add(&den, &k2, true).unwrap();
         assert_eq!((st.paired(&k1), st.paired(&k2).as_deref()), (None, Some("den")));
 
         // The key under another name, likewise.
-        assert!(st.add("attic", &k2, false).unwrap_err().to_string().contains("as den"));
-        st.add("attic", &k2, true).unwrap();
+        assert!(st.add(&attic, &k2, false).unwrap_err().to_string().contains("as den"));
+        st.add(&attic, &k2, true).unwrap();
         assert_eq!(st.pairs().unwrap().len(), 1);
         assert_eq!(st.paired(&k2).as_deref(), Some("attic"));
 
-        st.forget("attic").unwrap();
+        st.forget(&attic).unwrap();
         assert!(st.pairs().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }

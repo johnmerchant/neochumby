@@ -73,8 +73,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-use neochumby::apps::App;
-use neochumby::session::{Notice, Pipe, Player, Request};
+use neochumby::apps::{App, Word};
+use neochumby::session::{Notice, Pipe, Player, Reason, Request, StreamUrl};
 
 use neochumby_sys::jail::Process;
 use neochumby_sys::process::exited;
@@ -196,7 +196,7 @@ const LOGGED_UNKNOWN: u32 = 3;
 #[derive(Clone, Copy, Debug)]
 enum Next<'a> {
     /// Opens the app, telling it why (NEOCHUMBY_REASON) if there's a reason.
-    Open(&'a App, Option<&'static str>),
+    Open(&'a App, Option<Reason>),
     GiveUp,
     Restart,
 }
@@ -384,16 +384,20 @@ impl<'a, D: Device> Session<'a, D> {
         why
     }
 
-    fn open(&mut self, app: &'a App, reason: Option<&'static str>) -> std::io::Result<Front<'a>> {
+    fn open(&mut self, app: &'a App, reason: Option<Reason>) -> std::io::Result<Front<'a>> {
         let exe = app.exec.as_ref().ok_or_else(|| std::io::Error::other("no exec"))?;
         let mut launch = child::launch(app, exe, Role::Front, self.root);
         launch.player(self.player.map(|m| m.name.as_str()));
         if let Some(r) = reason {
-            launch.env(neochumby::session::REASON_ENV, r);
+            launch.env(neochumby::session::REASON_ENV, r.as_str());
         }
         // ncinit stops drawing on the screen: it's about to be the app's.
         let _ = std::fs::write("/tmp/neochumby.started", "");
-        eprintln!("neochumby: opening {}{}", app.name, reason.map(|r| format!(" ({r})")).unwrap_or_default());
+        eprintln!(
+            "neochumby: opening {}{}",
+            app.name,
+            reason.map(|r| format!(" ({})", r.as_str())).unwrap_or_default()
+        );
         if app.button
             && let Some(fd) = self.device.button_fd()
         {
@@ -453,7 +457,7 @@ impl<'a, D: Device> Session<'a, D> {
                 } else {
                     eprintln!("neochumby: the top button: ending {}, opening {}", f.app.name, self.start.name);
                     let _ = child::end(&mut f.child, self.timing.patience);
-                    return Next::Open(self.start, Some("button"));
+                    return Next::Open(self.start, Some(Reason::Button));
                 }
             }
             // The rest of a line the pipe had no room for.
@@ -552,7 +556,7 @@ impl<'a, D: Device> Session<'a, D> {
     /// `speaker <volume>` or `speaker off` from `app`, as `role`: only for
     /// an app whose access lists the speaker.
     fn speaker(&mut self, app: &'a App, role: Role, on: Option<u32>) {
-        if !app.access.speaker {
+        if !app.access.has(Word::Speaker) {
             eprintln!("neochumby: {}: asks for the speaker, but its access doesn't list it", app.name);
             return;
         }
@@ -577,18 +581,18 @@ impl<'a, D: Device> Session<'a, D> {
     /// `play <url>` or `play off` from `app`, as `role`: only for an app
     /// whose access lists the speaker. A new stream replaces any other
     /// (the player plays one); `play off` stops only the app's own.
-    fn play(&mut self, app: &'a App, role: Role, url: Option<String>) {
-        if !app.access.speaker {
+    fn play(&mut self, app: &'a App, role: Role, url: Option<StreamUrl>) {
+        if !app.access.has(Word::Speaker) {
             eprintln!("neochumby: {}: asks to play, but its access doesn't list the speaker", app.name);
             return;
         }
         match url {
             Some(u) => {
                 eprintln!("neochumby: {} asks to play {u}", app.name);
-                self.device.play(Some(&u));
+                self.device.play(Some(u.as_str()));
                 self.playing_by = Some((app.name.as_str(), role));
             }
-            None if self.playing_by.is_some_and(|(n, _)| n == app.name) => self.stop_playing("it asked"),
+            None if self.playing_by.is_some_and(|(n, _)| app.name == n) => self.stop_playing("it asked"),
             // Another app's stream, or none.
             None => {}
         }
@@ -1612,7 +1616,7 @@ mod tests {
                 ),
                 // Not the start app, nor its service: refused.
                 ("other", "", "ask 'player pause'"),
-                ("radio", "title=RADIO\nplayer=true\n", "exit 0"),
+                ("radio", "title=RADIO\nplayer=true\naccess=speaker\n", "exit 0"),
             ],
             &[
                 (
@@ -1692,7 +1696,7 @@ mod tests {
         );
         let core = [App {
             dir: root.clone(),
-            name: "core".into(),
+            name: "core".parse().unwrap(),
             title: None,
             exec: None,
             color: 0,

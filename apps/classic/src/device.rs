@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use neochumby::fb::{Fb, rgb};
 use neochumby::input::{self, Touchscreen};
-use neochumby::session::{Notice, Pipe};
+use neochumby::session::{Notice, Pipe, Reason};
 
 use crate::engine::Engine;
 use crate::plat::{Plat, Touch, wall_now};
@@ -137,7 +137,7 @@ pub fn run(dir: PathBuf) -> i32 {
     };
     let mut e = Engine::new(d, dir);
     if let Some(p) = Pipe::from_env() {
-        let button = neochumby::session::reason().as_deref() == Some("button");
+        let button = neochumby::session::reason() == Some(Reason::Button);
         e.set_session(Box::new(SessionPipe(p)), button);
     } else {
         eprintln!("neochumby-classic: not started by the session: no apps can be opened");

@@ -24,11 +24,9 @@
 pub mod aot;
 pub mod grant;
 pub mod host;
-pub mod manifest;
 
+use neochumby_proto::manifest::Manifest;
 use neochumby_wamr::{Error, Module, Runtime};
-
-use crate::manifest::Manifest;
 
 /// The variable naming the module to run.
 pub const WASM_ENV: &str = "NEOCHUMBY_WASM";
@@ -75,7 +73,7 @@ pub fn load<'r>(
     if manifest.catalog {
         grant::catalog_allowed(manifest)?;
     }
-    let recorded = aot.map(|b| (b, manifest.aot_key.as_deref(), manifest.aot_sha256.as_deref()));
+    let recorded = aot.zip(manifest.aot.as_ref());
     let (module, interpreted) = match aot::choose(&wasm, recorded) {
         // A compiled module this WAMR can't load after all (its AOT format
         // moved within a release, say) costs speed, not the app.

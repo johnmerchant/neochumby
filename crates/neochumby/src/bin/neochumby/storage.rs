@@ -32,7 +32,8 @@ use std::os::unix::fs::{PermissionsExt, lchown};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use neochumby::apps::App;
+use neochumby::apps::{App, Word};
+use neochumby_proto::Name;
 
 /// Where the apps' directories are, in RAM.
 pub const BASE: &str = "/run/neochumby-storage";
@@ -121,7 +122,7 @@ fn restore(from: &Path, to: &Path) -> io::Result<()> {
 pub struct Storage {
     base: PathBuf,
     /// Each app with `storage`, and the most it may use.
-    limits: Vec<(String, u64)>,
+    limits: Vec<(Name, u64)>,
     due: Instant,
     /// Where they are kept, and when next.
     keep: Option<PathBuf>,
@@ -134,7 +135,7 @@ impl Storage {
     pub fn new(base: PathBuf, apps: &[App]) -> Storage {
         let limits = apps
             .iter()
-            .filter(|a| a.access.storage)
+            .filter(|a| a.access.has(Word::Storage))
             .map(|a| {
                 let used = usage(&base.join(&a.name));
                 if used > CAP {
@@ -178,7 +179,7 @@ impl Storage {
     /// jailed; else root keeps it), if it has `storage`. None, logged, if
     /// it couldn't be made.
     pub fn dir(&self, app: &App, owner: Option<u32>) -> Option<PathBuf> {
-        if !app.access.storage {
+        if !app.access.has(Word::Storage) {
             return None;
         }
         let dir = self.base.join(&app.name);
@@ -232,7 +233,7 @@ mod tests {
 
     fn with_storage(name: &str) -> App {
         let mut a = app(name, false);
-        a.access.storage = true;
+        a.access = a.access.with(Word::Storage);
         a
     }
 
