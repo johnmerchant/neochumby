@@ -917,8 +917,8 @@ session's: it binds each service's as it starts, before any app runs,
 and hands it to the service (`NEOCHUMBY_LISTENER`), so no app can take
 another's name first. Another app can do the
 same as that app's **frontend**: it shows the app in its place. Its
-manifest says which (`frontend = "airplay"`), with an `exec`, in text
-mode or with `fb`. The owner approves it in the Chumby's settings,
+manifest says which (`frontend = "airplay"`), with an `exec` or a
+`wasm`, in text mode or with `fb`. The owner approves it in the Chumby's settings,
 `neochumbyd set NAME frontend_<app>=<frontend>` (`-` in the app's name
 written `_`; or the same line in the stick's `neochumby.conf`), from the
 session's next start. Then:
@@ -932,6 +932,18 @@ session's next start. Then:
   tells them apart;
 - the app keeps everything else: its service, its companion, its
   `access`, and the player's `pause` and `resume`.
+
+A frontend built as WebAssembly needs the same approval, and gets the same
+connection from the wasm runner, under its own uid: `neochumby_guest::service`,
+a stream that doesn't wait, and a `wait` for it and stdin together. The
+runner connects **once, before it locks itself down**, to the app its
+manifest names and only if the session says it's approved
+(`NEOCHUMBY_FRONTEND`); after that it can open no socket. So it can't
+connect again: once the service has closed, it asks the session to open the
+app anew (`neochumby_guest::open("airplay")`) and exits. Unapproved, it runs,
+and finds its service closed. In text mode the runner makes its terminal
+raw, which the module can't. An app from the catalog can't be a frontend:
+its installer leaves `frontend` out of the manifest it writes.
 
 An app has at most one approved frontend. One that isn't in the tree, or
 whose manifest names another app, is refused and logged, and the app
@@ -961,7 +973,11 @@ repository of its own, can take its place:
   runs the time on while playing. Send `ToService::Control` for play/pause,
   next, previous and the volume. When the connection closes (the service
   restarts with its receiver), connect again.
-- **The manifest:** `frontend = "airplay"` and an `exec`; `fb` and
+- **As WebAssembly,** depend on `neochumby-guest` in place of `neochumby`,
+  and take the connection the runner made: `neochumby_guest::service::connection()`.
+  The messages, `Reader` and `send` are the same. `apps/airplay/wasm` is
+  AirPlay's own screen so (`tools/tree OUT airplay ./apps/airplay/wasm`).
+- **The manifest:** `frontend = "airplay"` and an `exec` (or a `wasm`); `fb` and
   `touch` in `access` to draw the screen yourself, or neither for text
   mode. Not `player`, `service` or `companion`: those stay AirPlay's, and
   AirPlay's service still opens AirPlay, and so your frontend, when a
@@ -994,7 +1010,8 @@ fn play_pause(sock: &mut std::os::unix::net::UnixStream) -> std::io::Result<()> 
 To wait on touches and the service together, as AirPlay's own does,
 `neochumby_sys::fd::readable` takes both. `dev/emulate-airplay` tests a
 frontend on the emulator, where the receiver is a stand-in
-(`dev/airplay-standin`).
+(`dev/airplay-standin`), given the frontend's directory in a tree as its last
+argument if it draws AirPlay's own screen, as `apps/airplay/wasm` does.
 
 ## Files in the tree
 

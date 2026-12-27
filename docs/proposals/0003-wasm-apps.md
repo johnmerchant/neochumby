@@ -113,7 +113,8 @@ module that breaks WAMR has broken one jail, not the session.
 The runner then:
 
 1. Opens what the app's `access` grants (the framebuffer, the touchscreen,
-   the companion channel), and nothing else.
+   the companion channel) and an approved frontend's connection to its app's
+   service, and nothing else.
 2. Reads the module, and its `.aot` if there is one and it was compiled for
    this runner (below).
 3. **Checks the module's imports against the grant.** A module that imports
@@ -137,6 +138,7 @@ native code in the runner, not as bounds-checked wasm.
 | `touch_poll(ptr) -> n`: the next touch, mapped through the Chumby's calibration | `touch` |
 | `accel(ptr) -> ok` | `accel` |
 | `companion_send(ptr, len)`, `companion_recv(ptr, cap, timeout_ms) -> n`: neochumby-proto's typed channel to the app's own companion | a `companion` in the manifest |
+| `service_read(ptr, len) -> n`, `service_write(ptr, len) -> n`, `service_wait(timeout_ms) -> bits`: a frontend's connection to its app's service, made by the runner before it locks down | a `frontend` in the manifest, and the owner's approval of it |
 | `request(ptr, len)`: a line on the session's request pipe (`open <app>`) | always |
 | `now_ms()`, `sleep_ms(ms)`, `log(ptr, len)` | always |
 
