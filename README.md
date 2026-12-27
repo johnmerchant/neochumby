@@ -400,7 +400,8 @@ sudo apt update && sudo apt install neochumbyd
 
 (The source starts with the first release after its signing key is set up. Until
 then, take the `.deb` from [the release](https://github.com/johnmerchant/neochumby/releases)
-and `sudo apt install ./neochumbyd_VERSION_ARCH.deb`.)
+check it with `gh attestation verify FILE --repo johnmerchant/neochumby`
+(from v2026.12.1 on), and `sudo apt install ./neochumbyd_VERSION_ARCH.deb`.)
 
 It runs neochumbyd under systemd at once, with the unit below (more options in
 `/etc/default/neochumbyd`), and fills the tree: the apps, and the stable kernel
