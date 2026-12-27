@@ -65,6 +65,13 @@ neochumbyd delivered.
   it finds an internet socket of its in `/proc/net` (it looks once a
   second). That finds a socket; it doesn't stop one. A packet sent between
   two looks goes unseen.
+- **A transition sees two apps' screens, and can send them nowhere.** The
+  program the owner chose with `transition=` is handed a picture of the app
+  leaving and of the one opening. Its jail gives it none of its app's
+  `access`, no storage and an empty network namespace, and its stdout is
+  read as drawing commands, each checked, never as anything else. It draws
+  over the screen for up to 3 seconds a switch. An app with `root` runs its
+  transition as root, unjailed, as it runs the app.
 - **What the session does as root for an app** is narrow: the mute and
   volume, the backlight (the start app only), and the player
   `btplay`, where there is one, run with an `http://` URL checked character by character as

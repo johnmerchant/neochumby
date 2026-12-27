@@ -57,6 +57,9 @@
 //! anew in its jail, its own; the host's /dev is left as it is. It may have
 //! PROCESSES processes, FILES descriptors and no core dumps.
 //!
+//! An app's transition (transition.rs) gets none of its `access`, and an
+//! empty network namespace.
+//!
 //! `access = ["root"]` (home) and the session's own services
 //! (neochumby-sync) run as before: root, unjailed.
 //!
@@ -72,7 +75,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use neochumby::apps::App;
+use neochumby::apps::{Access, App};
 use neochumby::input;
 use neochumby_sys::jail::{Jail, Limit, Process, User};
 
@@ -134,8 +137,9 @@ fn libraries(root: &Path) -> io::Result<Vec<(std::path::PathBuf, String)>> {
 }
 
 /// What an app is started as: its exec, in front, its service, or its
-/// transition (transition.rs), which reaches nothing beyond its stdin and
-/// stdout but what `access` gives a service.
+/// transition (transition.rs). That is handed pictures of other apps'
+/// screens, so it gets none of its app's `access`, and no network at all:
+/// only its directory, /tmp, its stdin and its stdout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     Front,
@@ -334,7 +338,7 @@ pub fn start(
     neochumby_sys::elf::check_app_dir(&app.dir, loader)?;
     let libraries = if dynamic { libraries(root)? } else { Vec::new() };
     let uid = number(app)?;
-    let a = app.access;
+    let a = if role == Role::Transition { Access::default() } else { app.access };
     let front = role == Role::Front;
     let path = |p: &Path| {
         p.to_str().map(str::to_string).ok_or_else(|| io::Error::other(format!("{}: not UTF-8", p.display())))
@@ -424,6 +428,9 @@ pub fn start(
         j.stdio(t, t);
     } else if let Some((stdin, stdout)) = given.stdio {
         j.stdio(stdin, stdout);
+    }
+    if role == Role::Transition {
+        j.offline();
     }
 
     env.push(("NEOCHUMBY_ROOT".into(), path(root)?));
