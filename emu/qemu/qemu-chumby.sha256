@@ -1,6 +1,6 @@
 # The SHA-256 of qemu-chumby's prebuilt QEMU for the commit the submodule
 # pins, which emu/qemu/fetch checks; emu/qemu/fetch --pin writes it.
-# qemu-chumby 7ca4d636a07aa244469b9679d0038d64bf724f90
-2c715aee68f12d80655d5465f5cd3954a889bc543b18d8fbc58b8251d888952a  qemu-chumby-7ca4d636a07aa244469b9679d0038d64bf724f90-linux-x86_64.tar.xz
-3fcb2cf39a687c90a983791129fc8f8c7faf0c3314201aa6257c13fd4f32822e  qemu-chumby-7ca4d636a07aa244469b9679d0038d64bf724f90-linux-aarch64.tar.xz
-97fb11c83784708d6037577494465b05761c101a4ff519571c56973b9f3ccdf6  qemu-chumby-7ca4d636a07aa244469b9679d0038d64bf724f90-macos-arm64.tar.xz
+# qemu-chumby c09e3f0c5bb1e86d1ddf4abb3f5f06ba42efab97
+730e888a54db7b69004f836770c6f7253555199e09e08ec8a5745486ca46938d  qemu-chumby-c09e3f0c5bb1e86d1ddf4abb3f5f06ba42efab97-linux-x86_64.tar.xz
+95aa3ddd3e0056f41cf1355a7edfd66fc4c8d8074ead48caa648e5656e760e23  qemu-chumby-c09e3f0c5bb1e86d1ddf4abb3f5f06ba42efab97-linux-aarch64.tar.xz
+200d706e735e8aa0d76e56d59adea00ef5f5973c413ca5920fe47d9b41bd6e2a  qemu-chumby-c09e3f0c5bb1e86d1ddf4abb3f5f06ba42efab97-macos-arm64.tar.xz
