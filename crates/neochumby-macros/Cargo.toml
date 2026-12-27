@@ -4,7 +4,7 @@ description = "neochumby's macros: an app's companion, checked against its Cargo
 license = "MIT"
 # Its own semver, not the workspace's: published on crates.io (see
 # CONTRIBUTING.md).
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 publish = true
 repository.workspace = true

@@ -4,7 +4,7 @@ description = "neochumby: the session and the device library for the Chumby Clas
 license = "MIT"
 # Its own semver, not the workspace's: published on crates.io (see
 # CONTRIBUTING.md).
-version = "0.0.1"
+version = "0.0.9"
 edition.workspace = true
 publish = true
 repository.workspace = true

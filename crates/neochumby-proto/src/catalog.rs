@@ -117,8 +117,8 @@ pub struct Listing {
     pub downloads: u64,
     pub recent_downloads: u64,
     pub stars: Option<u64>,
-    /// "verified build" (Some(true)) or "unverified" (Some(false)), once
-    /// looked up; None before, or if it can't be installed.
+    /// Signed (Some(true)) or not (Some(false), so it can't be installed),
+    /// once looked up; None before, or if something else stops it.
     pub verified: Option<bool>,
     /// Looked up, and it can't be installed (it asks for what is refused,
     /// say).
@@ -136,9 +136,11 @@ pub struct Details {
     pub description: String,
     pub repository: String,
     pub downloads: u64,
+    /// Signed: its modules' attestations verified. One that isn't can't be
+    /// installed.
     pub verified: bool,
-    /// Verified: which workflow built it ("built by .github/workflows/...
-    /// in https://github.com/..."); else why it is unverified.
+    /// Signed: which workflow built it ("built by .github/workflows/...
+    /// in https://github.com/..."); else why it isn't.
     #[serde(default)]
     pub build: String,
     /// What it asks for that it may be granted, in its order.

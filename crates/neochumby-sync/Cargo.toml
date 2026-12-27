@@ -4,7 +4,7 @@ description = "A Chumby's tree on its stick, kept in step with its neochumbyd"
 license = "MIT"
 # Its own semver, not the workspace's: published on crates.io (see
 # CONTRIBUTING.md).
-version = "0.0.1"
+version = "0.0.9"
 edition.workspace = true
 publish = true
 repository.workspace = true

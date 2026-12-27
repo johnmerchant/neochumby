@@ -138,6 +138,8 @@ pub struct Publish<'a> {
     /// The bytes the index's checksum is of, if not the .crate's.
     pub cksum_of: Option<&'a [u8]>,
     pub yanked: bool,
+    /// Its app module has no attestation.
+    pub unsigned: bool,
     pub extra_files: &'a [&'a str],
 }
 
@@ -150,6 +152,7 @@ impl Default for Publish<'_> {
             bytes: None,
             cksum_of: None,
             yanked: false,
+            unsigned: false,
             extra_files: &[],
         }
     }
@@ -176,6 +179,9 @@ impl Fake {
     /// index); the app's bytes.
     pub fn publish(&self, p: Publish) -> Vec<u8> {
         let bytes = p.bytes.clone().unwrap_or_else(|| wasm(p.version));
+        if !p.unsigned {
+            self.attest(&bytes);
+        }
         let dl = format!("/dl/app-{}.wasm", p.version);
         self.serve(&dl, bytes.clone());
         let app = p
@@ -207,6 +213,12 @@ impl Fake {
     /// the crate's repository.
     pub fn attest(&self, bytes: &[u8]) {
         self.attest_as(bytes, Make { sha256: sha256(bytes), ..Make::default() });
+    }
+
+    /// GitHub answers nothing useful when asked for `bytes`' attestations.
+    pub fn attestations_fail(&self, bytes: &[u8]) {
+        let path = format!("/github/repos/someone/neochumby-weather/attestations/sha256:{}", sha256(bytes));
+        self.route(&path, 503, "{}", None);
     }
 
     /// An attestation for `bytes`, as `m` makes it.
@@ -273,7 +285,7 @@ fn installs_checked_and_pinned_without_a_wamrc() {
         "WEATHER  neochumby-weather 1.2.0",
         "published by  someone",
         "1234 (56",
-        "verified build",
+        "signed: built by .github/workflows/release.yml",
         "access        fb, touch",
         "interpreted, slowly",
     ] {
@@ -287,7 +299,7 @@ fn installs_checked_and_pinned_without_a_wamrc() {
     assert!(!app.join("app.aot").exists());
     assert_eq!(
         std::fs::read_to_string(app.join("manifest")).unwrap(),
-        "title=WEATHER\ncolor=336699\nwasm=app.wasm\naccess=fb,touch\nneochumbyd=optional\nsource=catalog\ncrate=neochumby-weather@1.2.0\nverified=yes\n"
+        "title=WEATHER\ncolor=336699\nwasm=app.wasm\naccess=fb,touch\nneochumbyd=optional\nsource=catalog\ncrate=neochumby-weather@1.2.0\n"
     );
     // Only the temporary directory's rename put it there: nothing else is left.
     assert_eq!(std::fs::read_dir(tree.join("apps")).unwrap().count(), 1);
@@ -310,7 +322,7 @@ fn installs_checked_and_pinned_without_a_wamrc() {
 }
 
 #[test]
-fn unverified_and_with_a_companion() {
+fn with_a_companion_signed_too() {
     let (fake, dir) = (Fake::start(), temp("companion"));
     let tree = dir.join("tree");
     let comp = wasm("companion");
@@ -332,8 +344,11 @@ fn unverified_and_with_a_companion() {
         assert!(e.contains("it has a companion") && e.contains("wasm-companions"), "{e}");
         return;
     }
+    // The app is signed; its companion isn't, yet.
+    let e = prepare(&fake.http(), &spec("1.2.0"), &tree, None).err().unwrap();
+    assert!(e.contains("it isn't signed: no attestation of its companion .wasm"), "{e}");
+    fake.attest(&comp);
     let plan = prepare(&fake.http(), &spec("1.2.0"), &tree, None).unwrap();
-    assert!(plan.summary().contains("UNVERIFIED: no attestation"), "{}", plan.summary());
     assert!(plan.summary().contains("network: api.open-meteo.com"));
     // Its hosts are approved too, as what it asks for.
     assert!(plan.approve(&yes("fb")).unwrap_err().contains("--access fb,api.open-meteo.com"));
@@ -344,7 +359,7 @@ fn unverified_and_with_a_companion() {
     assert_eq!(std::fs::read(app.join("companion.wasm")).unwrap(), comp);
     assert_eq!(
         std::fs::read_to_string(app.join("manifest")).unwrap(),
-        "title=WEATHER\nwasm=app.wasm\naccess=fb\nneochumbyd=required\ncompanion=companion.wasm\nnetwork=api.open-meteo.com\nsource=catalog\ncrate=neochumby-weather@1.2.0\nverified=no\n"
+        "title=WEATHER\nwasm=app.wasm\naccess=fb\nneochumbyd=required\ncompanion=companion.wasm\nnetwork=api.open-meteo.com\nsource=catalog\ncrate=neochumby-weather@1.2.0\n"
     );
 }
 
@@ -373,7 +388,7 @@ fn compiles_with_wamrc_and_records_the_key() {
     assert_eq!(
         std::fs::read_to_string(app.join("manifest")).unwrap(),
         format!(
-            "title=WEATHER\ncolor=336699\nwasm=app.wasm\naot=app.aot\naot-key={key}\naot-sha256={}\naccess=fb,touch\nneochumbyd=optional\nsource=catalog\ncrate=neochumby-weather@1.2.0\nverified=no\n",
+            "title=WEATHER\ncolor=336699\nwasm=app.wasm\naot=app.aot\naot-key={key}\naot-sha256={}\naccess=fb,touch\nneochumbyd=optional\nsource=catalog\ncrate=neochumby-weather@1.2.0\n",
             sha256(&aot)
         )
     );
@@ -387,7 +402,7 @@ fn compiles_with_wamrc_and_records_the_key() {
     let m = std::fs::read_to_string(app.join("manifest")).unwrap();
     assert!(m.contains("aot-key=sha256:") && m.contains("/wamr:2.5.0-fedcba987654/"), "{m}");
     assert_eq!(m.matches("aot=").count(), 1);
-    assert!(m.ends_with("verified=no\n"));
+    assert!(m.ends_with("crate=neochumby-weather@1.2.0\n"));
 }
 
 #[test]
@@ -404,6 +419,7 @@ fn a_wasm_not_the_pinned_one_is_refused() {
     let app =
         format!("app = {{ url = \"{}/dl/app-1.2.0.wasm\", sha256 = \"{}\" }}", fake.base, sha256(b"something else"));
     fake.publish(Publish { app: Some(app), ..Publish::default() });
+    fake.attest(b"something else");
     let e = prepare(&fake.http(), &spec("1.2.0"), &dir, None).err().unwrap();
     assert!(e.contains("isn't the one its Cargo.toml pins"), "{e}");
 }
@@ -648,14 +664,23 @@ fn repositories_are_compared_normalised() {
     assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
 }
 
-/// A verified build is one whose attestation verifies, for this file and
-/// this repository; anything else is unverified, and says why.
+/// An app is installed only with an attestation that verifies, for this
+/// file and this repository; anything else is refused, and says why.
 #[test]
-fn verified_only_by_an_attestation_that_verifies() {
-    let (fake, dir) = (Fake::start(), temp("verified"));
+fn only_with_an_attestation_that_verifies() {
+    let (fake, dir) = (Fake::start(), temp("signed"));
     let tree = dir.join("tree");
-    let bytes = fake.publish(Publish::default());
-    let label = |fake: &Fake| prepare(&fake.http(), &spec("1.2.0"), &tree, None).unwrap().attestation;
+    let bytes = fake.publish(Publish { unsigned: true, ..Publish::default() });
+    let label = |fake: &Fake| prepare(&fake.http(), &spec("1.2.0"), &tree, None).map(|p| p.attestation);
+
+    // None at all: refused, even by an owner who says yes, and its module
+    // is never fetched.
+    let e = install(&fake, &tree, "1.2.0", &yes("fb,touch"), None).err().unwrap();
+    assert!(e.contains("it isn't signed: no attestation of its app .wasm"), "{e}");
+    assert!(fake.requests("/dl/app-1.2.0.wasm").is_empty() && !tree.exists());
+    // GitHub not answering is no signature either.
+    fake.attestations_fail(&bytes);
+    assert!(label(&fake).unwrap_err().contains("couldn't be checked"));
 
     fake.attest(&bytes);
     let v = label(&fake).unwrap();
@@ -679,10 +704,9 @@ fn verified_only_by_an_attestation_that_verifies() {
     // Signed by a Sigstore neochumbyd doesn't trust (the real one's
     // trusted root, not the test's).
     fake.attest(&bytes);
-    let plan = prepare(&Http::with_token(Sources::local(&fake.base), None), &spec("1.2.0"), &tree, None).unwrap();
-    assert!(plan.attestation.is_err());
-    assert!(plan.summary().contains("UNVERIFIED"));
-    assert!(plan.manifest(None).contains("verified=no\n"));
+    let real = Http::with_token(Sources::local(&fake.base), None);
+    let e = prepare(&real, &spec("1.2.0"), &tree, None).err().unwrap();
+    assert!(e.contains("doesn't verify"), "{e}");
 }
 
 /// The installed app at `tree`, as its manifest records it.
@@ -712,7 +736,16 @@ fn updates_apply_by_themselves_unless_they_ask_for_more() {
     assert_eq!(update::auto_update(&fake.http(), &state, &tree, None), [updated]);
     assert_eq!(installed(&tree), "neochumby-weather@1.2.1");
     let log = std::fs::read_to_string(state.join(update::LOG)).unwrap();
-    assert!(log.contains("apps/weather: updated from 1.2.0 to 1.2.1 by itself (a verified build"), "{log}");
+    assert!(log.contains("apps/weather: updated from 1.2.0 to 1.2.1 by itself (it asks for nothing new)"), "{log}");
+
+    // A newer one that isn't signed: never applied, and logged.
+    fake.publish(Publish { version: "1.2.2", meta: "title = \"WEATHER\"\n", unsigned: true, ..Publish::default() });
+    fake.list(&state, "1.2.2");
+    let failed = Outcome::Failed { app: "weather".into(), to: "1.2.2".into() };
+    assert_eq!(update::auto_update(&fake.http(), &state, &tree, None), [failed]);
+    assert_eq!(installed(&tree), "neochumby-weather@1.2.1");
+    let log = std::fs::read_to_string(state.join(update::LOG)).unwrap();
+    assert!(log.contains("not updated to 1.2.2") && log.contains("it isn't signed"), "{log}");
 
     // An older one listed is never taken.
     fake.list(&state, "1.0.0");
@@ -811,7 +844,7 @@ fn installs_through_the_admin_socket_need_the_token() {
     assert!(!tree.join("apps/weather").exists());
     let a = request(&st, &format!("install {spec} touch,fb {token}"));
     assert!(a.ends_with("ok weather\n"), "{a}");
-    assert!(a.contains("summary build         verified build"), "{a}");
+    assert!(a.contains("summary build         signed: built by"), "{a}");
     assert_eq!(installed(&tree), "neochumby-weather@1.2.0");
 
     assert_eq!(request(&st, "auto-update"), "ok on\n");

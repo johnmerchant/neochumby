@@ -80,10 +80,10 @@ fn the_catalog_a_page_at_a_time() {
     let text = f.text();
     assert!(f.row(0).starts_with(" GET APPS") && f.row(0).ends_with("1-4 of 10"), "{text}");
     // Title and label; publisher, downloads and version; description.
-    assert!(f.row(1).starts_with(" WEATHER") && f.row(1).ends_with("verified build"), "{text}");
+    assert!(f.row(1).starts_with(" WEATHER") && f.row(1).ends_with("signed"), "{text}");
     assert_eq!(f.row(2), "  by someone  12,345 downloads  v1.0.0");
     assert_eq!(f.row(3), "  Forecasts for your city, by touch, with a long...");
-    assert!(f.row(5).starts_with(" APP1") && f.row(5).ends_with("UNVERIFIED"), "{text}");
+    assert!(f.row(5).starts_with(" APP1") && f.row(5).ends_with("UNSIGNED"), "{text}");
     assert!(f.row(9).ends_with("not looked up"), "{text}");
     assert!(f.row(13).ends_with("can't install"), "{text}");
     assert_eq!(f.style(2, 1), Style::fg(Color::White).bold());
@@ -171,7 +171,7 @@ fn details_then_install_approved_on_the_chumby_then_the_server() {
     let f = app.draw(COLS, ROWS);
     let t = f.text();
     assert!(f.row(0).starts_with(" WEATHER") && f.row(0).ends_with("v1.0.0"), "{t}");
-    assert!(f.row(1).starts_with(" by someone") && f.row(1).ends_with("verified build"), "{t}");
+    assert!(f.row(1).starts_with(" by someone") && f.row(1).ends_with("signed"), "{t}");
     assert!(f.row(2).contains("12,345 downloads   180 KB"), "{t}");
     assert!(t.contains("- the screen (it draws it itself)\n   - the touchscreen\n"), "{t}");
     assert!(t.contains("- the internet, from the server, at:\n       api.open-meteo.com\n"), "{t}");

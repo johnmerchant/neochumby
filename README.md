@@ -515,7 +515,7 @@ neochumbyd catalog auto-update off # or on, the default
 
 `install` names a version, always. It fetches and checks the crate and
 its modules, then shows the title, the publisher on crates.io, its
-downloads, whether its build is verified, the access it asks for, its
+downloads, the workflow that built and signed it, the access it asks for, its
 companion's hosts, and whether it will run compiled or interpreted, and
 asks y/N. Without a terminal it needs `--yes --access WORDS`, WORDS naming
 exactly what it asks, its access words and its companion's hosts
@@ -537,12 +537,15 @@ checked as an install is, and logged in `<state>/catalog.log`.
 `neochumbyd catalog auto-update off` stops updates by themselves; then
 each one waits for the owner.
 
-**"Verified build"** means one of GitHub's artifact attestations for the
-app's `.wasm` verified on the server: a Sigstore bundle signed by a
-certificate from Sigstore's Fulcio for a GitHub Actions run of a workflow
-in the crate's own repository, logged in Sigstore's Rekor, for that very
-file. It is a label, never a requirement. Anything else is **unverified**,
-and `install`, the log and GET APPS say so, and why.
+**Every app must be signed.** neochumbyd installs or updates an app only if
+one of GitHub's artifact attestations verifies for its `.wasm`, and another
+for its companion's: a Sigstore bundle signed by a certificate from
+Sigstore's Fulcio for a GitHub Actions run of a workflow in the crate's own
+repository, logged in Sigstore's Rekor, for that very file. Anything else
+is refused, with why, and no option overrides it. To publish an app, build
+its modules in a workflow of its repository and give them to
+[`actions/attest`](https://github.com/actions/attest) there, with
+`id-token: write` and `attestations: write`.
 
 With a wamrc built by `tools/wamrc` (`--wamrc`, or NEOCHUMBY_WAMRC, on
 `install` and `serve`), the app is compiled for the Chumby, sandboxed, and
@@ -552,13 +555,13 @@ is checked.
 
 **GET APPS** (the catalog app) shows the catalog on a paired Chumby, in
 text mode, a page at a time: each app's title, publisher, a line of its
-description, downloads, and **verified build** or **UNVERIFIED**, with why. An app's
+description, downloads, and **signed** or **UNSIGNED**, which can't be installed. An app's
 details say what it asks for, plainly, its version and size, and whether
 it would be slow (no wamrc on the server); access a catalog app never gets
 is shown as refused. Its companion is neochumbyd itself
 (`companion = "neochumbyd:catalog"`), which answers from the cache, and
 looks up each app's details (by fetching and checking it, as an install
-does) once per version: the best-ranked in the background, others when
+does) once per version, or again if it wasn't signed: the best-ranked in the background, others when
 first asked. A Chumby can have looked up only apps in the cache, from
 crates.io and GitHub only, a few a minute. GET installs nothing on the Chumby's say alone. Its owner
 allows the access on the Chumby; neochumbyd checks the app again and

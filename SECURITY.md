@@ -139,6 +139,14 @@ neochumbyd delivered.
   or takes anything less, so nobody in between can talk them down to it. A
   key is known by its SHA-256, which is what `neochumbyd add` takes and the
   stick holds.
+- **What GitHub builds for a release is signed.** Every image, package and
+  source archive on a dated release carries a GitHub attestation (Sigstore's)
+  of the workflow and commit that made it, and the release job stops at one
+  that doesn't check. So do the prebuilt images, the SDK crates from
+  neochumby-sys 0.0.12 on, and qemu-chumby's builds from 27 December 2026.
+  `gh attestation verify FILE --repo johnmerchant/neochumby` checks one. The
+  release's tag is signed too. v2026.12.0 came before this: only its images
+  are attested.
 - **What isn't post-quantum is other people's:** neochumbyd's own HTTPS (the
   catalog's, and wasm companions') offers X25519MLKEM768 first and uses it where the
   server has it, but the servers' certificates, and the attestations of catalog
@@ -228,8 +236,8 @@ neochumbyd delivered.
   without it (for people who run a hypervisor like Proxmox, the host's
   kernel may be one), and neochumbyd in LXC or Docker, where it's root in
   the container anyway. Both together close what Landlock leaves open.
-- **Installing from the catalog checks what it fetches, and labels who
-  built it.** `neochumbyd install crate:NAME@VERSION` refuses a yanked
+- **Installing from the catalog checks what it fetches, and takes only
+  signed apps.** `neochumbyd install crate:NAME@VERSION` refuses a yanked
   version; refuses a `.crate` whose sha256 isn't the one crates.io's
   sparse index records; and refuses a module that isn't fetched over
   HTTPS, isn't the sha256 its Cargo.toml pins, or isn't WebAssembly
@@ -255,9 +263,11 @@ neochumbyd delivered.
   owner looking again: if that matters to you, `neochumbyd catalog
   auto-update off`. `serve --no-catalog-refresh` stops neochumbyd asking
   crates.io and GitHub by itself at all.
-- **"Verified build" is checked here, and is a label, not a requirement.**
-  neochumbyd verifies GitHub's attestation for the app's `.wasm` itself,
-  as a Sigstore bundle: its certificate chains to Sigstore's Fulcio (the
+- **A catalog app must be signed, and neochumbyd checks it itself.** It
+  installs or updates one only with a GitHub attestation that verifies for
+  the app's `.wasm`, and one for its companion's, whoever asks: there is no
+  option around it, and GitHub not answering is a refusal too. Each is
+  checked as a Sigstore bundle: its certificate chains to Sigstore's Fulcio (the
   public-good instance's roots are built into neochumbyd) and was valid
   when Rekor logged the signature, by the log's signed promise; the DSSE
   signature checks with that certificate; the certificate is for a GitHub
@@ -265,9 +275,9 @@ neochumbyd delivered.
   statement is SLSA provenance naming the module's sha256. It doesn't
   check certificate transparency or Rekor's inclusion proof (the signed
   promise stands for it), and an attestation logged only in a Rekor v2 log
-  is unverified for now. The label says a workflow in that repository
+  is refused for now. A signature says a workflow in that repository
   built that file. It says nothing of whether the author is honest or the
-  code is safe, and "unverified" doesn't mean malicious. The modules'
+  code is safe. The modules'
   sha256, pinned in the crate, are what is checked. None of this makes the
   Rust project or crates.io vouch for an app.
 - **A Chumby's GET APPS only asks.** It names the version and the exact
