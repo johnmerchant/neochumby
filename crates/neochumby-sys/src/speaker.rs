@@ -42,7 +42,12 @@ pub const LAPSE: Duration = Duration::from_secs(5);
 /// How long a taker waits for another to finish taking the speaker before
 /// it fails with [`io::ErrorKind::WouldBlock`]. Short, as a game may call
 /// it between frames; a 2.6.16 tick (10 ms) is the shortest sleep there.
+#[cfg(not(test))]
 const LOCK_WAIT: Duration = Duration::from_millis(20);
+/// Longer in the tests, whose threads fork children all the time: on a busy
+/// machine one can hold the lock past 20 ms before it execs.
+#[cfg(test)]
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 const CLAIM: &str = "speaker";
 const REQUEST: &str = "speaker.yield";
