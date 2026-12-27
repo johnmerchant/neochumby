@@ -28,6 +28,9 @@ the settings.
                                   (QEMU's wav audiodev, whose header's
                                   sizes stay zero: the samples follow its
                                   44 bytes)
+         [--touched]              the kernel started as the stock
+                                  firmware's handoff leaves things, with a
+                                  pen held on the screen from before it is
          [--boot]                 accepted, for the scenarios: the full
                                   system always boots through the hooks
          [--build]                QEMU and images built from source, never
@@ -498,6 +501,8 @@ def cmd_start(state, opts, tree):
     if opts.get("audio"):
         props["audiodev"] = "speaker"
         extra = ["-audiodev", f"wav,id=speaker,path={os.path.abspath(opts['audio'])}"]
+    if opts.get("touched"):
+        props.update({"handoff": "on", "pen-down": "on"})
     with tempfile.TemporaryDirectory() as work:
         psp = psp_dir(work, images["factory_psp"], opts.get("psp")) if p["psp"] == "nand" else None
         m.start(kernel=images["kernel"], nand=images["nand"], psp=psp, initrd=images["initrd"],
@@ -814,10 +819,11 @@ def main(argv):
             "qemu": flag(args, "--qemu"),
             "audio": flag(args, "--audio"),
             "fast": "--fast" in args,
+            "touched": "--touched" in args,
             "build": "--build" in args,
             "no_fetch": "--no-fetch" in args,
         }
-        args = [a for a in args if a not in ("--fast", "--boot", "--build", "--no-fetch")]
+        args = [a for a in args if a not in ("--fast", "--touched", "--boot", "--build", "--no-fetch")]
         binds = []
         while "--bind" in args:
             src, _, guest = flag(args, "--bind").partition(":")
